@@ -1,13 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { confirmDestructive } from "@/components/ui/confirm-dialog";
 import { useRouter, useSearchParams } from "next/navigation";
 import type { DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import toast, { Toaster } from "react-hot-toast";
-import { AlignLeft, CalendarPlus2, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, MapPin, MoreVertical, Palette, Bell, Plus, Repeat2, Trash2, UsersRound, X } from "@/components/icons";
+import { AlignLeft, CalendarPlus2, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, MapPin, Palette, Bell, Plus, Repeat2, Trash2, UsersRound, X } from "@/components/icons";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { mobilePrimaryActionClass } from "@/components/page-header-utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -26,17 +26,26 @@ import { useSelectedMailbox } from "@/components/mailbox-provider";
 import { useSidebar } from "@/components/sidebar-state";
 import { UpcomingSidebar } from "../upcoming-sidebar";
 import { DayEvents } from "./day-events";
+import { MonthGrid } from "./month-grid";
+import { CalendarSubscribeDialog } from "./subscribe-dialog";
+import { InviteResponseDialog } from "./invite-response-dialog";
 import type { CalendarEvent, CalendarView, EventDragPreview, EventResizeEdge, EventResizeSession } from "./types";
 import {
   addDays, addMonths, calendarAnchorDay, CALENDAR_END_HOUR, CALENDAR_HOUR_HEIGHT, CALENDAR_START_HOUR,
-  currentTimePosition, dateKey, defaultCalendarStart, dropStartForPosition, EVENT_COLOR_CLASSES, eventEndAfterMinutes, eventPosition, expandCalendarEvents,
-  formatEventRange, formatHour, formatLocalDateTime,
+  currentTimePosition, isPendingInvite, dateKey, defaultCalendarStart, dropStartForPosition, EVENT_COLOR_CLASSES, eventEndAfterMinutes, eventPosition, expandCalendarEvents,
+  formatEventRange, formatHour, formatLocalDateTime, toCalendarOverrides,
   monthGridDates, PAST_EVENT_COLOR_CLASSES, rescheduleCalendarOccurrence, resizeEventTimes, startOfDay, startOfMonth, startOfWeek, WEEKDAY_OPTIONS,
+  type CalendarOccurrenceOverride, type CalendarOccurrenceResponse, type CalendarOverridesInput,
 } from "./utils";
 import clsx from "clsx";
 import { DialogFrame } from "@/components/dialog-frame";
+import { Select } from "@/components/ui/select";
 
 const eventFieldClass = "h-9 border-transparent bg-transparent px-2 shadow-none hover:bg-white/60 focus:border-blue-600 focus:bg-white focus:shadow-sm";
+// The header slot is a node in the layout; it never changes once mounted, so there is nothing to subscribe to.
+const subscribeToHeaderSlot = () => () => {};
+const getHeaderSlot = () => document.getElementById("calendar-header-slot");
+const getServerHeaderSlot = () => null;
 
 export default function CalendarPage() {
   const { t } = useLanguage();
@@ -45,14 +54,27 @@ export default function CalendarPage() {
   const [eventsVersion, setEventsVersion] = useState(0);
   const [currentTime, setCurrentTime] = useState(() => Date.now());
   const [visibleDate, setVisibleDate] = useState(() => new Date());
-  const [view, setView] = useState<CalendarView>("week");
+  // Only a choice made in the view switcher is remembered; jumping into a day from the month grid is not.
+  const [view, setView] = useState<CalendarView>(() => {
+    try {
+      const saved = window.localStorage.getItem("mailflare.calendar.view");
+      if (saved === "month" || saved === "week" || saved === "day") return saved;
+    } catch { /* storage can be blocked; the default view is fine */ }
+    return "week";
+  });
+  const [pendingInvite, setPendingInvite] = useState<CalendarEvent | null>(null);
+  function chooseView(next: CalendarView) {
+    setView(next);
+    try { window.localStorage.setItem("mailflare.calendar.view", next); } catch { /* not remembered */ }
+  }
   const [monthPickerOpen, setMonthPickerOpen] = useState(false);
+  const [subscribeOpen, setSubscribeOpen] = useState(false);
   const [pickerMonth, setPickerMonth] = useState(() => new Date());
   const monthPickerRef = useRef<HTMLDivElement | null>(null);
   const monthPickerPopupRef = useRef<HTMLDivElement | null>(null);
   const [monthPickerPos, setMonthPickerPos] = useState<{ top: number; left: number } | null>(null);
   const openedEventFromUrl = useRef<string | null>(null);
-  const [headerTarget, setHeaderTarget] = useState<HTMLElement | null>(null);
+  const headerTarget = useSyncExternalStore(subscribeToHeaderSlot, getHeaderSlot, getServerHeaderSlot);
   const [draggedEvent, setDraggedEvent] = useState<CalendarEvent | null>(null);
   const [resizingEvent, setResizingEvent] = useState<CalendarEvent | null>(null);
   const [dragPreview, setDragPreview] = useState<EventDragPreview | null>(null);
@@ -62,7 +84,17 @@ export default function CalendarPage() {
   const [color, setColor] = useState<string>(DEFAULT_FOLDER_COLOR);
   const [repeat, setRepeat] = useState<CalendarRepeat>("none");
   const [repeatDays, setRepeatDays] = useState<number[]>(DEFAULT_REPEAT_DAYS);
+  const [repeatInterval, setRepeatInterval] = useState(1);
+  const [repeatWeekday, setRepeatWeekday] = useState<number | null>(null);
+  const [repeatWeek, setRepeatWeek] = useState<number | null>(null);
+  const [monthlyMode, setMonthlyMode] = useState<"day" | "weekday">("day");
   const [reminderMinutes, setReminderMinutes] = useState<number | null>(null);
+  const [occurrenceResponses, setOccurrenceResponses] = useState<Record<string, CalendarOccurrenceResponse[]>>({});
+  const overridesRef = useRef<Map<string, CalendarOccurrenceOverride[]> | undefined>(undefined);
+  const overridesFor = useCallback((event: CalendarEvent) => {
+    const seriesId = event.id.includes("@") ? event.id.slice(0, event.id.lastIndexOf("@")) : event.id;
+    return overridesRef.current?.get(seriesId) ?? overridesRef.current?.get(event.id);
+  }, []);
   const [startsAt, setStartsAt] = useState("");
   const [endsAt, setEndsAt] = useState("");
   const [durationOptionsOpen, setDurationOptionsOpen] = useState(false);
@@ -72,6 +104,25 @@ export default function CalendarPage() {
   const [location, setLocation] = useState("");
   const [description, setDescription] = useState("");
   const [editing, setEditing] = useState<CalendarEvent | null>(null);
+  const guestReplies = (() => {
+    try {
+      const responses = JSON.parse(editing?.attendeeResponses || "{}") as Record<string, string>;
+      return Object.entries(responses).map(([email, status]) => `${email} ${t(`calendar.guestResponse.${status}` as Parameters<typeof t>[0])}`).join(", ");
+    } catch { return ""; }
+  })();
+  const occurrenceReplies = (() => {
+    if (!editing) return "";
+    const separator = editing.id.lastIndexOf("@");
+    const seriesId = separator > 0 ? editing.id.slice(0, separator) : editing.id;
+    const list = [...(occurrenceResponses[seriesId] ?? []), ...(separator < 0 ? [] : occurrenceResponses[editing.id] ?? [])];
+    const occurrenceMs = separator > 0 ? Number(editing.id.slice(separator + 1)) : null;
+    const relevant = occurrenceMs != null && Number.isSafeInteger(occurrenceMs) ? list.filter((item) => item.occurrenceMs === occurrenceMs) : list;
+    if (!relevant.length) return "";
+    return relevant.map((item) => {
+      const day = formatUserDate(new Date(item.occurrenceMs), { month: "short", day: "numeric" });
+      return `${day}: ${item.guest} ${t(`calendar.guestResponse.${item.status}` as Parameters<typeof t>[0])}`;
+    }).join(", ");
+  })();
   const [pendingAction, setPendingAction] = useState<"save" | string | null>(null);
   const router = useRouter();
   const eventFromUrl = useSearchParams().get("event");
@@ -100,10 +151,6 @@ export default function CalendarPage() {
     : null, [dragPreview, previewEvent]);
 
   useEffect(() => {
-    setHeaderTarget(document.getElementById("calendar-header-slot"));
-  }, []);
-
-  useEffect(() => {
     const interval = window.setInterval(() => setCurrentTime(Date.now()), 60_000);
     return () => window.clearInterval(interval);
   }, []);
@@ -125,21 +172,34 @@ export default function CalendarPage() {
     };
   }, [monthPickerOpen]);
 
+  // Every refetch shows the loading bar until it settles.
+  const [loadingFor, setLoadingFor] = useState({ today, visibleDate, view, eventsVersion, t });
+  if (loadingFor.today !== today || loadingFor.visibleDate !== visibleDate || loadingFor.view !== view || loadingFor.eventsVersion !== eventsVersion || loadingFor.t !== t) {
+    setLoadingFor({ today, visibleDate, view, eventsVersion, t });
+    setLoading(true);
+  }
+
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    const start = new Date(Math.min(today.getTime(), weekStart.getTime(), startOfDay(visibleDate).getTime()));
-    const end = new Date(Math.max(addDays(today, 90).getTime(), addDays(weekStart, 7).getTime(), addDays(visibleDate, 1).getTime()));
+    const monthDates = view === "month" ? monthGridDates(visibleDate) : null;
+    const start = new Date(Math.min(today.getTime(), weekStart.getTime(), startOfDay(visibleDate).getTime(), monthDates?.[0].getTime() ?? Infinity));
+    const end = new Date(Math.max(addDays(today, 90).getTime(), addDays(weekStart, 7).getTime(), addDays(visibleDate, 1).getTime(), monthDates ? addDays(monthDates[41], 1).getTime() : 0));
     void authFetch(`/api/calendar/events?start=${start.toISOString()}&end=${end.toISOString()}`)
       .then((response) => {
         if (!response.ok) throw new Error(t("calendar.loadFailed"));
-        return response.json() as Promise<{ events?: Parameters<typeof expandCalendarEvents>[0] }>;
+        return response.json() as Promise<{ events?: Parameters<typeof expandCalendarEvents>[0]; overrides?: CalendarOverridesInput; occurrenceResponses?: Record<string, CalendarOccurrenceResponse[]> }>;
       })
-      .then((data) => { if (active) setEvents(expandCalendarEvents(data.events ?? [], start, end)); })
+      .then((data) => {
+        if (!active) return;
+        const overrides = toCalendarOverrides(data.overrides);
+        overridesRef.current = overrides;
+        setOccurrenceResponses(data.occurrenceResponses ?? {});
+        setEvents(expandCalendarEvents(data.events ?? [], start, end, overrides));
+      })
       .catch(() => { if (active) toast.error(t("calendar.loadFailed")); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [today, visibleDate, weekStart, eventsVersion, t]);
+  }, [today, visibleDate, weekStart, view, eventsVersion, t]);
 
   useEffect(() => {
     if (!eventFromUrl) { openedEventFromUrl.current = null; return; }
@@ -159,6 +219,10 @@ export default function CalendarPage() {
     setColor(DEFAULT_FOLDER_COLOR);
     setRepeat("none");
     setRepeatDays(DEFAULT_REPEAT_DAYS);
+    setRepeatInterval(1);
+    setRepeatWeekday(null);
+    setRepeatWeek(null);
+    setMonthlyMode("day");
     setReminderMinutes(null);
     setGuests("");
     setLocation("");
@@ -181,11 +245,16 @@ export default function CalendarPage() {
       let savedStart = editedStart;
       let savedEnd = editedEnd;
       if (editing && effectiveFrom) {
-        const next = rescheduleCalendarOccurrence(editing, editedStart, editedEnd, effectiveFrom);
+        const next = rescheduleCalendarOccurrence(editing, editedStart, editedEnd, effectiveFrom, overridesFor(editing));
         if (!next) { toast.error(t("calendar.noFuture")); return; }
         savedStart = next.startsAt;
         savedEnd = next.endsAt;
       }
+      const interval = Number.isInteger(repeatInterval) ? Math.min(999, Math.max(1, repeatInterval)) : 1;
+      // Mirrors the server: nth-weekday fields are monthly-only and both-or-null.
+      const weekday = repeat === "monthly" && monthlyMode === "weekday" ? repeatWeekday : null;
+      const week = repeat === "monthly" && monthlyMode === "weekday" ? repeatWeek : null;
+      if (repeat === "monthly" && monthlyMode === "weekday" && (weekday == null || week == null)) { toast.error(t("calendar.saveFailed")); return; }
       const repeatAnchorDay = editing?.repeat === "monthly" && startsAt.slice(0, 10) === formatLocalDateTime(new Date(editing.startsAt)).slice(0, 10)
         ? editing.repeatAnchorDay ?? calendarAnchorDay(editing, new Date(editing.seriesStartsAt ?? editing.startsAt))
         : calendarAnchorDay(editing, editedStart);
@@ -193,7 +262,7 @@ export default function CalendarPage() {
         method: editing ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          title, startsAt: savedStart.toISOString(), endsAt: savedEnd.toISOString(), color, repeat, repeatDays, repeatAnchorDay, reminderMinutes, effectiveFrom: effectiveFrom?.toISOString(), moveOccurrenceToPast: movingToPast, attendees: guests.split(","),
+          title, startsAt: savedStart.toISOString(), endsAt: savedEnd.toISOString(), color, repeat, repeatDays, repeatAnchorDay, repeatInterval: interval, repeatWeekday: weekday, repeatWeek: week, reminderMinutes, effectiveFrom: effectiveFrom?.toISOString(), moveOccurrenceToPast: movingToPast, attendees: guests.split(","),
           timeZone: getUserTimeZone(),
           description,
           location,
@@ -203,6 +272,8 @@ export default function CalendarPage() {
         }),
       });
       if (response.ok) {
+        const result = (await response.json().catch(() => ({}))) as { inviteErrors?: string[] };
+        if (result.inviteErrors?.length) toast.error(t("calendar.inviteFailed"));
         setEventsVersion((version) => version + 1);
         setClosingEventEditor(true);
       } else {
@@ -218,11 +289,13 @@ export default function CalendarPage() {
 
   async function deleteEvent(id: string) {
     const recurring = editing && editing.repeat !== "none";
-    if (!window.confirm(recurring ? t("calendar.deleteFuture") : t("calendar.deleteEvent"))) return;
+    if (!await confirmDestructive(recurring ? t("calendar.deleteFuture") : t("calendar.deleteEvent"))) return;
     setPendingAction(id);
     try {
       const effectiveFrom = recurring ? new Date().toISOString() : undefined;
-      const response = await authFetch(`/api/calendar/events/${id}`, { method: "DELETE", headers: effectiveFrom ? { "Content-Type": "application/json" } : undefined, body: effectiveFrom ? JSON.stringify({ effectiveFrom }) : undefined });
+      const from = selectedMailbox?.senderAddresses?.[0] ??
+        (selectedMailbox ? `${selectedMailbox.localPart}@${selectedMailbox.hostname}` : "");
+      const response = await authFetch(`/api/calendar/events/${id}`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ effectiveFrom, from }) });
       if (response.ok) {
         setEventsVersion((version) => version + 1);
         setClosingEventEditor(true);
@@ -238,12 +311,18 @@ export default function CalendarPage() {
   }
 
   function editEvent(event: CalendarEvent) {
+    if (isPendingInvite(event)) { setPendingInvite(event); return; }
     setEditing(event);
     setTitle(event.title);
     setColor(normalizeCalendarColor(event.color));
     setRepeat(event.repeat);
     setReminderMinutes(event.reminderMinutes ?? null);
     setRepeatDays(event.repeat === "weekdays" ? parseCalendarRepeatDays(event.repeatDays) : DEFAULT_REPEAT_DAYS);
+    setRepeatInterval(Number.isInteger(event.repeatInterval) && (event.repeatInterval as number) >= 1 && (event.repeatInterval as number) <= 999 ? event.repeatInterval as number : 1);
+    const hasNth = event.repeat === "monthly" && event.repeatWeekday != null && event.repeatWeek != null;
+    setMonthlyMode(hasNth ? "weekday" : "day");
+    setRepeatWeekday(hasNth ? event.repeatWeekday ?? null : null);
+    setRepeatWeek(hasNth ? event.repeatWeek ?? null : null);
     setLocation(event.location ?? "");
     setDescription(event.description ?? "");
     setStartsAt(formatLocalDateTime(new Date(event.startsAt)));
@@ -274,7 +353,7 @@ export default function CalendarPage() {
       let savedStart = startsAt;
       let savedEnd = endsAt;
       if (effectiveFrom) {
-        const next = rescheduleCalendarOccurrence(event, startsAt, endsAt, effectiveFrom);
+        const next = rescheduleCalendarOccurrence(event, startsAt, endsAt, effectiveFrom, overridesFor(event));
         if (!next) { toast.error(t("calendar.noFuture")); return; }
         savedStart = next.startsAt;
         savedEnd = next.endsAt;
@@ -290,6 +369,9 @@ export default function CalendarPage() {
           color: event.color,
           repeat: event.repeat,
           repeatDays: parseCalendarRepeatDays(event.repeatDays),
+          repeatInterval: event.repeatInterval ?? 1,
+          repeatWeekday: event.repeatWeekday ?? null,
+          repeatWeek: event.repeatWeek ?? null,
           timeZone: getUserTimeZone(),
           repeatAnchorDay: event.repeat === "monthly" && dateKey(startsAt) === dateKey(new Date(event.startsAt))
             ? event.repeatAnchorDay ?? calendarAnchorDay(event, new Date(event.seriesStartsAt ?? event.startsAt))
@@ -401,7 +483,7 @@ export default function CalendarPage() {
               setMonthPickerPos({ top: rect.bottom + 12, left: Math.max(12, Math.min(rect.left, window.innerWidth - 460)) });
               setPickerMonth(startOfMonth(visibleDate));
               setMonthPickerOpen((open) => !open);
-            }} className="flex items-center gap-2 whitespace-nowrap text-lg font-semibold text-neutral-900 max-md:text-base max-md:font-medium" aria-haspopup="dialog" aria-expanded={monthPickerOpen}>
+            }} className="flex items-center gap-2 whitespace-nowrap text-sm font-medium text-neutral-700" aria-haspopup="dialog" aria-expanded={monthPickerOpen}>
               {formatUserDate(visibleDate, { month: "long", year: "numeric" })}
               <ChevronDown className="h-5 w-5 text-neutral-500" />
             </button>
@@ -413,10 +495,10 @@ export default function CalendarPage() {
                   </h2>
                   <div className="flex items-center gap-2">
                     <button type="button" aria-label={t("calendar.previousMonth")} onClick={() => setPickerMonth(addMonths(pickerMonth, -1))} className="flex h-9 w-9 items-center justify-center rounded-full text-neutral-600 hover:bg-neutral-200/70">
-                      <ChevronLeft className="h-6 w-6" />
+                      <ChevronLeft className="h-5 w-5" />
                     </button>
                     <button type="button" aria-label={t("calendar.nextMonth")} onClick={() => setPickerMonth(addMonths(pickerMonth, 1))} className="flex h-9 w-9 items-center justify-center rounded-full text-neutral-600 hover:bg-neutral-200/70">
-                      <ChevronRight className="h-6 w-6" />
+                      <ChevronRight className="h-5 w-5" />
                     </button>
                   </div>
                 </div>
@@ -444,29 +526,26 @@ export default function CalendarPage() {
           </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <button type="button" aria-label={t(view === "week" ? "calendar.previousView.week" : "calendar.previousView.day")} onClick={() => setVisibleDate(addDays(visibleDate, view === "week" ? -7 : -1))} className="flex h-10 w-10 items-center justify-center rounded-full text-neutral-600 hover:bg-white"><ChevronLeft className="h-6 w-6" /></button>
-            <button type="button" aria-label={t(view === "week" ? "calendar.nextView.week" : "calendar.nextView.day")} onClick={() => setVisibleDate(addDays(visibleDate, view === "week" ? 7 : 1))} className="flex h-10 w-10 items-center justify-center rounded-full text-neutral-600 hover:bg-white"><ChevronRight className="h-6 w-6" /></button>
+            <button type="button" aria-label={t(`calendar.previousView.${view}`)} onClick={() => setVisibleDate(view === "month" ? addMonths(visibleDate, -1) : addDays(visibleDate, view === "week" ? -7 : -1))} className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-neutral-600 hover:bg-neutral-50"><ChevronLeft className="h-5 w-5" /></button>
+            <button type="button" aria-label={t(`calendar.nextView.${view}`)} onClick={() => setVisibleDate(view === "month" ? addMonths(visibleDate, 1) : addDays(visibleDate, view === "week" ? 7 : 1))} className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-neutral-600 hover:bg-neutral-50"><ChevronRight className="h-5 w-5" /></button>
             <button type="button" onClick={() => setVisibleDate(new Date())} className="h-10 rounded-full max-md:hidden bg-white px-4 text-sm font-medium text-neutral-700 hover:bg-neutral-50">{t("calendar.today")}</button>
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild>
-                <button type="button" aria-label={t("calendar.options")} className="flex h-10 w-10 items-center justify-center rounded-full text-neutral-600 hover:bg-white md:hidden"><MoreVertical className="h-5 w-5" /></button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content align="end" sideOffset={4} className="z-[130] min-w-40 rounded-xl border border-neutral-200 bg-white p-1 text-sm shadow-xl md:hidden">
-                  <DropdownMenu.Item onSelect={() => setVisibleDate(new Date())} className="cursor-pointer rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100">{t("calendar.today")}</DropdownMenu.Item>
-                  <DropdownMenu.Separator className="my-1 h-px bg-neutral-100" />
-                  {(["week", "day"] as const).map((option) => <DropdownMenu.Item key={option} onSelect={() => setView(option)} className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100">{option === "week" ? t("calendar.week") : t("calendar.day")}{view === option && <Check className="h-4 w-4 text-blue-600" />}</DropdownMenu.Item>)}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-            <div className="relative max-md:hidden">
-              <select value={view} onChange={(event) => setView(event.target.value as CalendarView)} aria-label={t("calendar.view")} className="h-10 appearance-none rounded-full border-0 bg-white pl-4 pr-10 text-sm font-medium text-neutral-700 hover:bg-neutral-50">
-                <option value="week">{t("calendar.week")}</option>
-                <option value="day">{t("calendar.day")}</option>
-              </select>
-              <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-5 w-5 -translate-y-1/2 text-neutral-600" />
+            <div className="ml-1 flex items-center max-md:ml-0">
+              <Button disabled={pendingAction !== null} onClick={() => openNewEvent()} className={clsx("h-10 rounded-l-full rounded-r-none bg-blue-600 pl-4 pr-3 text-white hover:bg-blue-500")}><Plus className="h-5 w-5" />{t("calendar.newEvent")}</Button>
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button type="button" aria-label={t("calendar.options")} className="flex h-10 w-9 items-center justify-center rounded-l-none rounded-r-full border-l border-white/40 bg-blue-600 text-white hover:bg-blue-500"><ChevronDown className="h-5 w-5" /></button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content align="end" sideOffset={4} className="z-[130] min-w-48 rounded-xl border border-neutral-200 bg-white p-1 text-sm shadow-xl">
+                    <DropdownMenu.Item onSelect={() => setVisibleDate(new Date())} className="cursor-pointer rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100 md:hidden">{t("calendar.today")}</DropdownMenu.Item>
+                    <DropdownMenu.Item onSelect={() => setSubscribeOpen(true)} className="cursor-pointer rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100">{t("calendar.subscribe")}</DropdownMenu.Item>
+                    <DropdownMenu.Separator className="my-1 h-px bg-neutral-100" />
+                    <DropdownMenu.Label className="px-3 pb-1 pt-2 text-xs font-medium text-neutral-500">{t("calendar.view")}</DropdownMenu.Label>
+                    {(["month", "week", "day"] as const).map((option) => <DropdownMenu.Item key={option} onSelect={() => chooseView(option)} className="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100"><span className="flex h-4 w-4 shrink-0 items-center justify-center">{view === option && <Check className="h-4 w-4 text-blue-600" />}</span>{t(`calendar.${option}`)}</DropdownMenu.Item>)}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
             </div>
-            <Button disabled={pendingAction !== null} onClick={() => openNewEvent()} className={clsx("ml-1 max-md:ml-0 h-10 rounded-full bg-blue-600 px-4 text-white hover:bg-blue-500", mobilePrimaryActionClass)}><Plus className="h-5 w-5" />{t("calendar.newEvent")}</Button>
           </div>
         </div>,
         headerTarget,
@@ -475,6 +554,10 @@ export default function CalendarPage() {
 
       <section aria-busy={loading} className="min-h-0 min-w-0 flex-1 rounded-t-3xl bg-white flex flex-col overflow-hidden">
         <div className="min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain">
+          {view === "month" ? (
+            <MonthGrid month={visibleDate} today={today} events={events} currentTime={currentTime}
+              onSelectDay={(day) => openNewEvent(day)} onOpenDay={(day) => { setVisibleDate(day); setView("day"); }} onEdit={onEditEvent} />
+          ) : (
           <div className={clsx("w-full", view === "week" ? "min-w-190" : "min-w-90")}>
             <div className="sticky top-0 z-30 grid h-14 border-b border-neutral-200 bg-white" style={{ gridTemplateColumns: `64px repeat(${days.length}, minmax(0, 1fr))` }}>
               <div />
@@ -532,11 +615,15 @@ export default function CalendarPage() {
             ))}
           </div>
           </div>
+          )}
         </div>
       </section>
 
-      {adding && (
-        <div className={clsx("dialog-overlay fixed inset-0 z-50 flex items-center justify-center bg-neutral-950/35 p-4", closingEventEditor && "pointer-events-none")} data-state={closingEventEditor ? "closed" : "open"}>
+      <CalendarSubscribeDialog open={subscribeOpen} onOpenChange={setSubscribeOpen} />
+      <InviteResponseDialog event={pendingInvite} onClose={() => setPendingInvite(null)} onAnswered={() => setEventsVersion((version) => version + 1)} />
+
+      {adding && createPortal(
+        <div className={clsx("dialog-overlay fixed inset-0 z-[120] flex items-center justify-center bg-black/35 p-4 dark:bg-black/55", closingEventEditor && "pointer-events-none")} data-state={closingEventEditor ? "closed" : "open"}>
           <DialogFrame label={editing ? t("calendar.editEvent") : t("calendar.createEvent")} onClose={() => { if (pendingAction !== "save") setClosingEventEditor(true); }} className="dialog-content max-h-[calc(100dvh-2rem)] w-full max-w-xl overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl sm:p-6" data-state={closingEventEditor ? "closed" : "open"}
             onAnimationEnd={(event) => {
               if (!closingEventEditor || event.target !== event.currentTarget) return;
@@ -578,30 +665,83 @@ export default function CalendarPage() {
               <div className="grid grid-cols-[24px_minmax(0,1fr)] items-start gap-3">
                 <Bell aria-hidden="true" className="mt-2 h-5 w-5 text-neutral-600" />
                 <div className="relative min-w-0">
-                  <select value={reminderMinutes ?? ""} onChange={(event) => setReminderMinutes(event.target.value === "" ? null : Number(event.target.value))} aria-label={t("calendar.reminder")}
-                    className="h-9 w-full appearance-none rounded-md border border-transparent bg-transparent pl-2 pr-8 text-sm text-neutral-700 outline-none hover:bg-neutral-50 focus:border-blue-600 focus:bg-white">
+                  <Select value={reminderMinutes ?? ""} containerClassName="contents" onChange={(event) => setReminderMinutes(event.target.value === "" ? null : Number(event.target.value))} aria-label={t("calendar.reminder")}
+                    className="h-9 rounded-md border border-transparent pl-2 pr-2 text-sm text-neutral-700 hover:bg-neutral-50 focus-visible:border-blue-600 focus-visible:bg-white">
                     <option value="">{t("calendar.reminder.none")}</option>
                     {REMINDER_MINUTE_OPTIONS.map((minutes) => (
                       <option key={minutes} value={minutes}>{t(`calendar.reminder.m${minutes}` as TranslationKey)}</option>
                     ))}
-                  </select>
-                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-500" />
+                  </Select>
                 </div>
               </div>
               <div className="grid grid-cols-[24px_minmax(0,1fr)] items-start gap-3">
                 <Repeat2 aria-hidden="true" className="mt-2 h-5 w-5 text-neutral-600" />
                 <div className="min-w-0">
                   <div className="relative">
-                    <select value={repeat} onChange={(event) => setRepeat(event.target.value as CalendarRepeat)} aria-label={t("calendar.repeat")}
-                    className="h-9 w-full appearance-none rounded-md border border-transparent bg-transparent pl-2 pr-8 text-sm text-neutral-700 outline-none hover:bg-neutral-50 focus:border-blue-600 focus:bg-white">
+                    <Select value={repeat} onChange={(event) => setRepeat(event.target.value as CalendarRepeat)} aria-label={t("calendar.repeat")} containerClassName="contents"
+                    className="h-9 rounded-md border border-transparent pl-2 pr-2 text-sm text-neutral-700 hover:bg-neutral-50 focus-visible:border-blue-600 focus-visible:bg-white">
                     <option value="none">{t("calendar.repeat.none")}</option>
                     <option value="daily">{t("calendar.repeat.daily")}</option>
                     <option value="weekly">{t("calendar.repeat.weekly")}</option>
                     <option value="monthly">{t("calendar.repeat.monthly")}</option>
+                    <option value="yearly">{t("calendar.repeat.yearly")}</option>
                     <option value="weekdays">{t("calendar.repeat.weekdays")}</option>
-                    </select>
-                    <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-500" />
+                    </Select>
                   </div>
+                  {repeat !== "none" && (
+                    <label className="flex items-center gap-2 px-2 pt-1 text-xs text-neutral-600">
+                      <span>{t("calendar.repeatInterval")}</span>
+                      <Input type="number" min={1} max={999} value={repeatInterval} onChange={(event) => {
+                        const next = Number(event.target.value);
+                        setRepeatInterval(Number.isInteger(next) ? Math.min(999, Math.max(1, next)) : 1);
+                      }} aria-label={t("calendar.repeatInterval")} className="h-7 w-20 px-2 text-xs" />
+                      <span>{t(`calendar.intervalUnit.${repeat}` as TranslationKey)}</span>
+                    </label>
+                  )}
+                  {repeat === "monthly" && (
+                    <div role="group" aria-label={t("calendar.repeat")} className="flex flex-wrap gap-1.5 px-2 pt-1">
+                      <button type="button" aria-pressed={monthlyMode === "day"} onClick={() => setMonthlyMode("day")}
+                        className={clsx("rounded-full px-2.5 py-1 text-xs font-medium", monthlyMode === "day" ? "bg-blue-600 text-white" : "bg-neutral-100 text-neutral-600 hover:bg-neutral-200")}>
+                        {t("calendar.monthlyMode.day")}
+                      </button>
+                      <button type="button" aria-pressed={monthlyMode === "weekday"} onClick={() => {
+                        setMonthlyMode("weekday");
+                        if (repeatWeekday == null) {
+                          const anchor = parseUserDateTimeLocal(startsAt);
+                          setRepeatWeekday(anchor ? anchor.getDay() : 1);
+                        }
+                        if (repeatWeek == null) setRepeatWeek(1);
+                      }}
+                        className={clsx("rounded-full px-2.5 py-1 text-xs font-medium", monthlyMode === "weekday" ? "bg-blue-600 text-white" : "bg-neutral-100 text-neutral-600 hover:bg-neutral-200")}>
+                        {t("calendar.monthlyMode.weekday")}
+                      </button>
+                    </div>
+                  )}
+                  {repeat === "monthly" && monthlyMode === "weekday" && (
+                    <div className="flex flex-wrap items-center gap-2 px-2 pt-1">
+                      <label className="text-xs text-neutral-600">
+                        <span className="mr-1">{t("calendar.repeatWeek")}</span>
+                        <Select value={repeatWeek ?? ""} onChange={(event) => setRepeatWeek(event.target.value === "" ? null : Number(event.target.value))} aria-label={t("calendar.repeatWeek")} containerClassName="contents"
+                          className="h-7 rounded-md border border-neutral-200 bg-white px-1 text-xs">
+                          <option value={1}>{t("calendar.repeatWeek.1")}</option>
+                          <option value={2}>{t("calendar.repeatWeek.2")}</option>
+                          <option value={3}>{t("calendar.repeatWeek.3")}</option>
+                          <option value={4}>{t("calendar.repeatWeek.4")}</option>
+                          <option value={5}>{t("calendar.repeatWeek.5")}</option>
+                          <option value={-1}>{t("calendar.repeatWeek.last")}</option>
+                        </Select>
+                      </label>
+                      <label className="text-xs text-neutral-600">
+                        <span className="mr-1">{t("calendar.repeatWeekday")}</span>
+                        <Select value={repeatWeekday ?? ""} onChange={(event) => setRepeatWeekday(event.target.value === "" ? null : Number(event.target.value))} aria-label={t("calendar.repeatWeekday")} containerClassName="contents"
+                          className="h-7 rounded-md border border-neutral-200 bg-white px-1 text-xs">
+                          {WEEKDAY_OPTIONS.map((day) => (
+                            <option key={day.value} value={day.value}>{t(`weekday.${day.value}` as TranslationKey)}</option>
+                          ))}
+                        </Select>
+                      </label>
+                    </div>
+                  )}
                   {repeat === "weekdays" && (
                     <div role="group" aria-label={t("calendar.repeatOnWeekdays")} className="flex flex-wrap gap-1.5 px-2 pt-1">
                       {WEEKDAY_OPTIONS.map((day) => (
@@ -618,6 +758,8 @@ export default function CalendarPage() {
               <div className="grid grid-cols-[24px_minmax(0,1fr)] items-center gap-3">
                 <UsersRound aria-hidden="true" className="h-5 w-5 text-neutral-600" />
                 <Input value={guests} onChange={(event) => setGuests(event.target.value)} placeholder={t("calendar.addGuests")} aria-label={t("calendar.guestsLabel")} className={eventFieldClass} />
+                {guestReplies && <p className="mt-1 px-2 text-xs text-neutral-600">{t("calendar.guestResponses", { list: guestReplies })}</p>}
+                {occurrenceReplies && <p className="mt-1 px-2 text-xs text-neutral-600">{t("calendar.occurrenceResponses", { list: occurrenceReplies })}</p>}
               </div>
               <div className="grid grid-cols-[24px_minmax(0,1fr)] items-center gap-3">
                 <MapPin aria-hidden="true" className="h-5 w-5 text-neutral-600" />
@@ -641,14 +783,15 @@ export default function CalendarPage() {
                 <div />
                 <div className="flex justify-between gap-2">
                   <div>{editing && <Button variant="ghost" disabled={pendingAction !== null} onClick={() => void deleteEvent(editing.id)} className="px-2 text-red-600 hover:bg-red-50"><Trash2 className="h-4 w-4" />{t("common.delete")}</Button>}</div>
-                  <Button onClick={() => void addEvent()} disabled={!title.trim() || !parseUserDateTimeLocal(startsAt) || !parseUserDateTimeLocal(endsAt) || parseUserDateTimeLocal(endsAt)! <= parseUserDateTimeLocal(startsAt)! || (repeat === "weekdays" && repeatDays.length === 0) || pendingAction === "save"} className="rounded-full bg-blue-600 px-6 text-white hover:bg-blue-700">
+                  <Button onClick={() => void addEvent()} disabled={!title.trim() || !parseUserDateTimeLocal(startsAt) || !parseUserDateTimeLocal(endsAt) || parseUserDateTimeLocal(endsAt)! <= parseUserDateTimeLocal(startsAt)! || (repeat === "weekdays" && repeatDays.length === 0) || (repeat === "monthly" && monthlyMode === "weekday" && (repeatWeekday == null || repeatWeek == null)) || pendingAction === "save"} className="rounded-full bg-blue-600 px-6 text-white hover:bg-blue-700">
                     {pendingAction === "save" ? t("common.saving") : t("settings.autoReply.save")}
                   </Button>
                 </div>
               </div>
             </div>
           </DialogFrame>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

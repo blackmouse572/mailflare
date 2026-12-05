@@ -4,6 +4,8 @@ import { getDb } from "@/db";
 import { messageAttachments, messages } from "@/db/schema";
 import { authorizeDrive } from "@/lib/drive/auth";
 import { getMailboxAccessLevel, hasMailboxPermission } from "@/lib/mailboxes/access";
+import { deleteUnreferencedObjects } from "@/lib/drive/shared-objects";
+import { isOthersDraft } from "@/lib/email/draft-access";
 
 const MAX_BULK = 200;
 
@@ -31,11 +33,13 @@ export async function POST(request: Request) {
 	let denied = 0;
 	for (let index = 0; index < ids.length; index += 50) {
 		const rows = await db
-			.select({ id: messageAttachments.id, r2Key: messageAttachments.r2Key, trashedAt: messageAttachments.trashedAt, mailboxId: messages.mailboxId, userId: messages.userId })
+			.select({ id: messageAttachments.id, r2Key: messageAttachments.r2Key, trashedAt: messageAttachments.trashedAt, mailboxId: messages.mailboxId, userId: messages.userId, privateDraft: messages.privateDraft })
 			.from(messageAttachments)
 			.innerJoin(messages, eq(messageAttachments.messageId, messages.id))
 			.where(inArray(messageAttachments.id, ids.slice(index, index + 50)));
 		for (const row of rows) {
+			// Another user's draft is private even to those who may change the mailbox.
+			if (isOthersDraft(row, user.id)) { denied += 1; continue; }
 			let allowed: boolean;
 			if (!row.mailboxId) allowed = row.userId === user.id;
 			else {
@@ -60,6 +64,6 @@ export async function POST(request: Request) {
 		if (body.action === "delete") await db.delete(messageAttachments).where(inArray(messageAttachments.id, slice));
 		else await db.update(messageAttachments).set({ trashedAt: body.action === "trash" ? new Date() : null }).where(inArray(messageAttachments.id, slice));
 	}
-	if (body.action === "delete" && targets.length) await env.BUCKET.delete(targets.map((row) => row.r2Key));
+	if (body.action === "delete" && targets.length) await deleteUnreferencedObjects(env, db, targets.map((row) => row.r2Key), { attachmentIds: targetIds });
 	return NextResponse.json({ count: targets.length, denied });
 }

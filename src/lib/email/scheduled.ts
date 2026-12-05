@@ -2,6 +2,7 @@ import { and, eq, exists, isNotNull } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { getDb } from "@/db";
 import { messages, outboundJobs } from "@/db/schema";
+import { logMessageHidden } from "@/lib/email/draft-access";
 
 /** Matches outbound messages whose send job is still waiting for its scheduled time. */
 export function scheduledMessageCondition(db: ReturnType<typeof getDb>): SQL {
@@ -27,6 +28,17 @@ export async function getScheduledTime(db: ReturnType<typeof getDb>, messageId: 
 	return job?.scheduledAt ?? null;
 }
 
+/** Moves a still-queued scheduled send to a new time. Returns the job id so the caller can
+ * wake the queue at the new time, or null when the send already left the queue. */
+export async function rescheduleScheduledSend(db: ReturnType<typeof getDb>, messageId: string, scheduledAt: Date): Promise<string | null> {
+	const [job] = await db
+		.update(outboundJobs)
+		.set({ scheduledAt, updatedAt: new Date() })
+		.where(and(eq(outboundJobs.messageId, messageId), eq(outboundJobs.status, "queued"), isNotNull(outboundJobs.scheduledAt)))
+		.returning({ id: outboundJobs.id });
+	return job?.id ?? null;
+}
+
 /** Cancels a scheduled send and returns the message to Drafts. Deletes only a job that is
  * still waiting: the queue consumer claims it (queued -> sending) before delivering, so a
  * send already under way is left alone. Returns false when there was nothing to cancel. */
@@ -36,6 +48,9 @@ export async function cancelScheduledSend(db: ReturnType<typeof getDb>, messageI
 		.where(and(eq(outboundJobs.messageId, messageId), eq(outboundJobs.status, "queued"), isNotNull(outboundJobs.scheduledAt)))
 		.returning({ id: outboundJobs.id });
 	if (!deleted.length) return false;
-	await db.update(messages).set({ status: "draft" }).where(and(eq(messages.id, messageId), eq(messages.status, "queued")));
+	const [cancelled] = await db.update(messages).set({ status: "draft", privateDraft: true }).where(and(eq(messages.id, messageId), eq(messages.status, "queued")))
+		.returning({ mailboxId: messages.mailboxId, threadId: messages.threadId });
+	// Drafts are private to their author: tell the JMAP change feeds readers of a shared mailbox lose sight of it.
+	if (cancelled) await logMessageHidden(db, { id: messageId, ...cancelled });
 	return true;
 }

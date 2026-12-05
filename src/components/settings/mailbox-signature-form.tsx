@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useState } from "react";
 import { useLanguage } from "@/components/language-provider";
 import { useSelectedMailbox } from "@/components/mailbox-provider";
 import { isHtmlSignature } from "@/components/compose/rich-text-utils";
@@ -13,17 +14,19 @@ import { updateMailboxSignature } from "./utils";
 export function MailboxSignatureForm() {
 	const { t } = useLanguage();
 	const { selectedMailbox, setSelectedMailbox, isLoading } = useSelectedMailbox();
-	const [signature, setSignature] = useState("");
-	const [savedSignature, setSavedSignature] = useState("");
+	const [signature, setSignature] = useState(selectedMailbox?.signature ?? "");
+	const [savedSignature, setSavedSignature] = useState(selectedMailbox?.signature ?? "");
 	const [status, setStatus] = useState<string | null>(null);
 	const [saving, setSaving] = useState(false);
+	const [syncedMailbox, setSyncedMailbox] = useState({ id: selectedMailbox?.id, signature: selectedMailbox?.signature });
 
-	useEffect(() => {
+	if (syncedMailbox.id !== selectedMailbox?.id || syncedMailbox.signature !== selectedMailbox?.signature) {
 		const nextSignature = selectedMailbox?.signature ?? "";
+		setSyncedMailbox({ id: selectedMailbox?.id, signature: selectedMailbox?.signature });
 		setSignature(nextSignature);
 		setSavedSignature(nextSignature);
 		setStatus(null);
-	}, [selectedMailbox?.id, selectedMailbox?.signature]);
+	}
 
 	async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
 		event.preventDefault();
@@ -43,8 +46,19 @@ export function MailboxSignatureForm() {
 		}
 	}
 
-	if (isLoading) return <p className="text-sm text-neutral-500">{t("settings.signature.loadingInbox")}</p>;
-	if (!selectedMailbox) return <p className="text-sm text-neutral-500">{t("settings.signature.selectInbox")}</p>;
+	if (!isLoading && !selectedMailbox) return <p className="text-sm text-neutral-500">{t("settings.signature.selectInbox")}</p>;
+	if (isLoading || !selectedMailbox) {
+		return (
+			<div className="space-y-4">
+				<div className="space-y-2">
+					<Skeleton className="h-4 w-56" />
+					<Skeleton className="h-36 w-full" />
+					<p className="text-xs leading-5 text-neutral-500">{t("settings.signature.hint")}</p>
+				</div>
+				<Button type="button" disabled>{t("settings.signature.save")}</Button>
+			</div>
+		);
+	}
 
 	const address = `${selectedMailbox.localPart}@${selectedMailbox.hostname}`;
 	const canManage = selectedMailbox.permission === "full_access";

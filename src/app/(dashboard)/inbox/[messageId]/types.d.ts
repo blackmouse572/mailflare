@@ -1,14 +1,17 @@
-import type { Message } from "@/hooks/types";
+import type { Message, ThreadMessage } from "@/hooks/types";
 import type { ReplyContentParts } from "@/lib/email/reply-content-types";
 
 export type MessageDetailResponse = {
 	message?: Message;
+	thread?: ThreadMessage[];
 	body?: {
 		htmlBody: string | null;
 		textBody: string | null;
 	} | null;
 	attachments?: MessageAttachment[];
 	unsubscribeUrl?: string | null;
+	/** Unsubscribe link found in the body when the message has no List-Unsubscribe header. */
+	unsubscribeViaBody?: string | null;
 	/** ISO time a queued message is waiting to be sent, when it is a scheduled send. */
 	scheduledAt?: string | null;
 	error?: string;

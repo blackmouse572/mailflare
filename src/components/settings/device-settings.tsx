@@ -1,6 +1,8 @@
 "use client";
 
+import { Skeleton } from "@/components/ui/skeleton";
 import { useEffect, useState } from "react";
+import { confirmDestructive } from "@/components/ui/confirm-dialog";
 import { Bell, Smartphone } from "@/components/icons";
 import { useLanguage } from "@/components/language-provider";
 import { Button } from "@/components/ui/button";
@@ -24,7 +26,7 @@ export function DeviceSettings() {
 	}, [t]);
 
 	async function remove(device: MobileDevice) {
-		if (!window.confirm(t("devices.signOutConfirm", { name: device.name }))) return;
+		if (!await confirmDestructive(t("devices.signOutConfirm", { name: device.name }))) return;
 		setBusy(device.id);
 		try {
 			await signOutDevice(device.id);
@@ -36,7 +38,7 @@ export function DeviceSettings() {
 		}
 	}
 
-	if (!devices) return <p className="text-sm text-neutral-500">{error ?? t("devices.loading")}</p>;
+	if (!devices) return error ? <p className="text-sm text-neutral-500">{error}</p> : <Skeleton className="h-16 w-full rounded-2xl" />;
 	if (devices.length === 0) return <p className="text-sm text-neutral-500">{t("devices.empty")}</p>;
 
 	return (

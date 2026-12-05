@@ -1,13 +1,19 @@
 /**
  * The Queue producer API with an in-process consumer. Delivery order and the
  * retry policy match wrangler.jsonc (three retries, ten seconds apart on
- * failure). Jobs live in memory: inbound mail is already on disk before it is
- * enqueued, so a restart at worst leaves a message unprocessed in the blob
- * store, never lost.
+ * failure). Jobs live in memory and are not re-queued after a restart: inbound
+ * mail is already on disk before it is enqueued, but a message whose job is
+ * lost stays unprocessed in the blob store, and the raw-mail sweeper removes
+ * unreferenced inbound files after 24 hours.
  */
 export type QueueConsumer = (body: unknown) => Promise<void>;
 
 type Pending = { body: unknown; attempts: number };
+
+/** Queue bodies can carry a credential (an IMAP import's password), which never goes to the log. */
+function redactSecrets(body: unknown): unknown {
+	return body && typeof body === "object" && "imapPassword" in body ? { ...body, imapPassword: "[redacted]" } : body;
+}
 
 export class InProcessQueue {
 	private consumer: QueueConsumer | null = null;
@@ -52,7 +58,7 @@ export class InProcessQueue {
 		} catch (error) {
 			console.error(`Queue ${this.name}: job failed`, error);
 			if (pending.attempts < this.maxRetries) this.schedule({ body: pending.body, attempts: pending.attempts + 1 }, 10_000);
-			else console.error(`Queue ${this.name}: giving up after ${this.maxRetries} retries`, pending.body);
+			else console.error(`Queue ${this.name}: giving up after ${this.maxRetries} retries`, redactSecrets(pending.body));
 		}
 	}
 

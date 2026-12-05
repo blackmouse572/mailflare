@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { confirmDestructive } from "@/components/ui/confirm-dialog";
+import type { DragEvent, MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { HeaderSearch } from "@/components/header-search";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -31,6 +32,7 @@ import type { DriveCategory } from "@/lib/drive/category-names";
 import { uploadDriveFile } from "../drive-upload";
 import type { DriveUploadEntry } from "../drive-upload-types";
 import { DriveUploadPanel } from "../drive-upload-panel";
+import { DrivePendingUploads } from "../drive-pending-uploads";
 import { clearDriveListings, readDriveListing, saveDriveListing } from "../drive-cache";
 import type { DriveListing } from "../drive-cache";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -38,6 +40,10 @@ import { canDropDrive, driveDropHandlers, endDriveDrag, isDriveDraggable, startD
 
 const menuItemClass = "flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-sm text-neutral-700 outline-none data-[highlighted]:bg-neutral-100";
 const dateFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
+// The header slot is a node in the layout; it never changes once mounted, so there is nothing to subscribe to.
+const subscribeToHeaderSlot = () => () => {};
+const getHeaderSlot = () => document.getElementById("drive-header-slot");
+const getServerHeaderSlot = () => null;
 
 export default function DrivePage() {
 	const { t } = useLanguage();
@@ -57,7 +63,7 @@ export default function DrivePage() {
 	const [ascending, setAscending] = useState(true);
 	const [dragging, setDragging] = useState(false);
 	const [search, setSearch] = useState(query);
-	const [headerTarget, setHeaderTarget] = useState<HTMLElement | null>(null);
+	const headerTarget = useSyncExternalStore(subscribeToHeaderSlot, getHeaderSlot, getServerHeaderSlot);
 	const [preview, setPreview] = useState<DriveItemDto | null>(null);
 	const [sharing, setSharing] = useState<DriveItemDto | null>(null);
 	const [naming, setNaming] = useState<{ mode: "create" | "rename"; item?: DriveItemDto; value: string } | null>(null);
@@ -82,14 +88,13 @@ export default function DrivePage() {
 	const requestRef = useRef(requestKey);
 	useEffect(() => { requestRef.current = requestKey; }, [requestKey]);
 
-	const load = useCallback(async () => {
+	const load = useCallback(() => {
 		const key = requestKey;
 		const search = new URLSearchParams({ view });
 		if (folder) search.set("parent", folder);
 		if (query) search.set("q", query);
 		if (typesParam) search.set("types", typesParam);
-		try {
-			const response = await authFetch(`/api/drive/items?${search}`);
+		return authFetch(`/api/drive/items?${search}`).then(async (response) => {
 			if (!response.ok) throw new Error();
 			const data = await response.json() as DriveListing;
 			saveDriveListing(key, data);
@@ -97,24 +102,31 @@ export default function DrivePage() {
 			setListing({ key, data }); setFailedKey(null);
 			window.dispatchEvent(new CustomEvent(DRIVE_STORAGE_EVENT, { detail: { used: data.storageUsed, limit: data.storageLimit } }));
 			window.dispatchEvent(new Event(DRIVE_FOLDERS_EVENT));
-		} catch {
+		}).catch(() => {
 			if (key === requestRef.current) setFailedKey(key);
-		}
+		});
 	}, [view, folder, query, typesParam, requestKey]);
 	// Reload after a change; other cached listings may be stale now, so they are dropped.
 	const refresh = useCallback(() => { clearDriveListings(); return load(); }, [load]);
 
 	useEffect(() => { void load(); }, [load]);
-	useEffect(() => { setSearch(query); }, [query]);
+	// The search box follows the URL whenever the query in it changes.
+	const [syncedQuery, setSyncedQuery] = useState(query);
+	if (syncedQuery !== query) { setSyncedQuery(query); setSearch(query); }
 	useEffect(() => {
 		const onRefresh = () => void refresh();
 		window.addEventListener(DRIVE_REFRESH_EVENT, onRefresh);
 		return () => window.removeEventListener(DRIVE_REFRESH_EVENT, onRefresh);
 	}, [refresh]);
-	useEffect(() => { setSelectedIds(new Set()); }, [requestKey]);
-	// Keep only selected items that are still listed (after a move, trash, upload or reload).
-	useEffect(() => { setSelectedIds((current) => { const present = new Set(items.map((item) => item.id)); const next = new Set([...current].filter((id) => present.has(id))); return next.size === current.size ? current : next; }); }, [items]);
-	useEffect(() => { setHeaderTarget(document.getElementById("drive-header-slot")); }, []);
+	// A new listing starts with nothing selected; otherwise keep only selected items that are still listed (after a move, trash, upload or reload).
+	const [selectionFor, setSelectionFor] = useState({ requestKey, items });
+	if (selectionFor.requestKey !== requestKey) {
+		setSelectionFor({ requestKey, items });
+		setSelectedIds(new Set());
+	} else if (selectionFor.items !== items) {
+		setSelectionFor({ requestKey, items });
+		setSelectedIds((current) => { const present = new Set(items.map((item) => item.id)); const next = new Set([...current].filter((id) => present.has(id))); return next.size === current.size ? current : next; });
+	}
 
 	const patchUpload = useCallback((id: string, patch: Partial<DriveUploadEntry>) => setUploads((list) => list.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry))), []);
 
@@ -184,6 +196,20 @@ export default function DrivePage() {
 		else setPreview(item);
 	}
 
+	/** An email attachment that is flagged downloads only after a confirmation. */
+	async function downloadAttachment(event: MouseEvent, item: DriveItemDto) {
+		if (!item.source) return;
+		event.preventDefault();
+		const url = driveFileUrl(item, true);
+		try {
+			const response = await authFetch(url, { method: "HEAD" });
+			if (response.status === 409 && !await confirmDestructive(t("attachment.risk.blocked"))) return;
+			window.location.assign(response.status === 409 ? `${url}&acknowledge=1` : url);
+		} catch {
+			window.location.assign(url);
+		}
+	}
+
 	function onDragEnter(event: DragEvent) {
 		if (!canWrite || !event.dataTransfer.types.includes("Files")) return;
 		event.preventDefault();
@@ -222,7 +248,8 @@ export default function DrivePage() {
 
 	const sorted = useMemo(() => sortDriveItems(items, sortKey, ascending), [items, sortKey, ascending]);
 	// Attachments can only be selected when the user may delete them.
-	const selectable = sorted.filter((item) => (item.source ? item.source.canDelete : canEditDrive(item.role)));
+	const selectable = useMemo(() => sorted.filter((item) => (item.source ? item.source.canDelete : canEditDrive(item.role))), [sorted]);
+	const selectableIds = useMemo(() => new Set(selectable.map((item) => item.id)), [selectable]);
 	const selectedItems = selectable.filter((item) => selectedIds.has(item.id));
 	const allSelected = selectable.length > 0 && selectedItems.length === selectable.length;
 	useEffect(() => { if (selectAllRef.current) selectAllRef.current.indeterminate = selectedItems.length > 0 && !allSelected; }, [selectedItems.length, allSelected]);
@@ -279,6 +306,7 @@ export default function DrivePage() {
 						<DriveTypeFilter value={types} onChange={setTypes} />
 					</div>
 				</div>
+				{view === "my" && !folder && !query && <DrivePendingUploads onChanged={() => void refresh()} />}
 				{view === "trash" && !folder && <p className="shrink-0 border-b border-neutral-200 bg-neutral-50 px-5 py-2 text-xs text-neutral-600">{t("drive.trashNotice", { days: 30 })}</p>}
 				<div style={gridStyle} className="grid shrink-0 grid-cols-[2rem_minmax(0,1fr)_2.5rem] items-center gap-x-4 border-b border-neutral-200 px-5 py-2 text-sm md:grid-cols-[var(--drive-columns)]">
 					<Checkbox ref={selectAllRef} checked={allSelected} onChange={() => setSelectedIds(allSelected ? new Set() : new Set(selectable.map((item) => item.id)))} disabled={selectable.length === 0} aria-label={t("drive.selectAll")} className="ml-1" />
@@ -309,7 +337,7 @@ export default function DrivePage() {
 								: {};
 							return (
 								<div key={item.id} role="listitem" style={gridStyle} draggable={isDriveDraggable(item)} onDragStart={(event) => onItemDragStart(event, item)} onDragEnd={onItemDragEnd} {...dropTarget} className={clsx("group grid grid-cols-[2rem_minmax(0,1fr)_2.5rem] items-center gap-x-4 rounded-lg px-3 text-sm md:grid-cols-[var(--drive-columns)]", dropFolder === item.id ? "bg-blue-100 ring-2 ring-inset ring-blue-500" : selectedIds.has(item.id) ? "bg-blue-50" : "hover:bg-neutral-50", movingIds.has(item.id) && "opacity-50")}>
-									<Checkbox checked={selectedIds.has(item.id)} onChange={() => toggleItem(item.id)} disabled={!selectable.includes(item)} aria-label={t("drive.selectItem", { name: item.name })} className={clsx("ml-1", !selectable.includes(item) && "invisible")} />
+									<Checkbox checked={selectedIds.has(item.id)} onChange={() => toggleItem(item.id)} disabled={!selectableIds.has(item.id)} aria-label={t("drive.selectItem", { name: item.name })} className={clsx("ml-1", !selectableIds.has(item.id) && "invisible")} />
 									<button type="button" onClick={() => open(item)} aria-disabled={item.trashedAt ? true : undefined} className="flex min-w-0 items-center gap-3 py-3 text-left aria-disabled:cursor-default">
 										<Icon size={16} className={clsx("shrink-0", className)} fill={item.kind === "folder" ? "currentColor" : "none"} />
 										<span className="truncate text-neutral-900">{item.name}</span>
@@ -325,14 +353,14 @@ export default function DrivePage() {
 										<DropdownMenu.Portal>
 											<DropdownMenu.Content align="end" sideOffset={4} className="z-[200] min-w-52 rounded-xl border border-neutral-200 bg-white p-1.5 shadow-xl">
 												{!item.trashedAt && <DropdownMenu.Item className={menuItemClass} onSelect={() => open(item)}>{t("drive.open")}</DropdownMenu.Item>}
-												{item.kind === "file" && !(item.source && item.trashedAt) && <DropdownMenu.Item asChild className={menuItemClass}><a href={driveFileUrl(item, true)}><Download size={16} />{t("drive.download")}</a></DropdownMenu.Item>}
+												{item.kind === "file" && !(item.source && item.trashedAt) && <DropdownMenu.Item asChild className={menuItemClass}><a href={driveFileUrl(item, true)} onClick={(event) => void downloadAttachment(event, item)}><Download size={16} />{t("drive.download")}</a></DropdownMenu.Item>}
 												{item.source && !item.trashedAt && <DropdownMenu.Item asChild className={menuItemClass}><a href={emailUrl(item.source)} target="_blank" rel="noopener noreferrer"><Mail size={16} />{t("drive.openEmail")}<span className="sr-only"> ({t("common.opensInNewTab")})</span></a></DropdownMenu.Item>}
 												{item.role === "owner" && !item.trashedAt && <DropdownMenu.Item className={menuItemClass} onSelect={() => setSharing(item)}><Share2 size={16} />{t("drive.share")}</DropdownMenu.Item>}
 												{canEditDrive(item.role) && !item.trashedAt && <DropdownMenu.Item className={menuItemClass} onSelect={() => setNaming({ mode: "rename", item, value: item.name })}><Pencil size={16} />{t("drive.rename")}</DropdownMenu.Item>}
 												{item.source?.canDelete && !item.trashedAt && <DropdownMenu.Item className={menuItemClass} onSelect={() => void mutate("/api/drive/attachments", json("POST", { action: "trash", ids: [item.id] }), t("drive.trashed"))}><Trash2 size={16} />{t("drive.moveToTrash")}</DropdownMenu.Item>}
 												{canEditDrive(item.role) && !item.source && !item.trashedAt && <DropdownMenu.Item className={menuItemClass} onSelect={() => void mutate(`/api/drive/items/${item.id}`, json("PATCH", { trashed: true }), t("drive.trashed"))}><Trash2 size={16} />{t("drive.moveToTrash")}</DropdownMenu.Item>}
 												{item.trashedAt && <DropdownMenu.Item className={menuItemClass} onSelect={() => void (item.source ? mutate("/api/drive/attachments", json("POST", { action: "restore", ids: [item.id] }), t("drive.restored")) : mutate(`/api/drive/items/${item.id}`, json("PATCH", { trashed: false }), t("drive.restored")))}><RotateCcw size={16} />{t("drive.restore")}</DropdownMenu.Item>}
-												{item.trashedAt && <DropdownMenu.Item className={clsx(menuItemClass, "text-red-600")} onSelect={() => { if (window.confirm(t("drive.confirmDelete", { name: item.name }))) void (item.source ? mutate("/api/drive/attachments", json("POST", { action: "delete", ids: [item.id] }), t("drive.deleted")) : mutate(`/api/drive/items/${item.id}`, { method: "DELETE" }, t("drive.deleted"))); }}><X size={16} />{t("drive.deleteForever")}</DropdownMenu.Item>}
+												{item.trashedAt && <DropdownMenu.Item className={clsx(menuItemClass, "text-red-600")} onSelect={async () => { if (await confirmDestructive(t("drive.confirmDelete", { name: item.name }))) void (item.source ? mutate("/api/drive/attachments", json("POST", { action: "delete", ids: [item.id] }), t("drive.deleted")) : mutate(`/api/drive/items/${item.id}`, { method: "DELETE" }, t("drive.deleted"))); }}><X size={16} />{t("drive.deleteForever")}</DropdownMenu.Item>}
 											</DropdownMenu.Content>
 										</DropdownMenu.Portal>
 									</DropdownMenu.Root>
@@ -364,10 +392,10 @@ export default function DrivePage() {
 								<span className="truncate text-base font-medium">{preview.name}</span>
 								<span className="flex shrink-0 items-center gap-1">
 									{preview.source && <a href={emailUrl(preview.source)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 rounded-full px-3 py-2 text-sm hover:bg-[rgb(255_255_255/0.15)]"><Mail size={16} />{t("drive.openEmail")}<ExternalLink size={12} aria-hidden="true" /><span className="sr-only"> ({t("common.opensInNewTab")})</span></a>}
-									<a href={driveFileUrl(preview, true)} aria-label={t("drive.download")} className="rounded-full p-2 hover:bg-[rgb(255_255_255/0.15)]"><Download size={18} /></a>
+									<a href={driveFileUrl(preview, true)} onClick={(event) => void downloadAttachment(event, preview)} aria-label={t("drive.download")} className="rounded-full p-2 hover:bg-[rgb(255_255_255/0.15)]"><Download size={18} /></a>
 								</span>
 							</DialogTitle>
-							<div className="min-h-0 flex-1 p-3 pt-0"><DrivePreviewBody src={driveFileUrl(preview)} downloadHref={driveFileUrl(preview, true)} contentType={preview.contentType} name={preview.name} /></div>
+							<div className="min-h-0 flex-1 p-3 pt-0"><DrivePreviewBody src={driveFileUrl(preview)} downloadHref={driveFileUrl(preview, true)} onDownload={(event) => void downloadAttachment(event, preview)} contentType={preview.contentType} name={preview.name} /></div>
 						</div>
 					)}
 				</DialogContent>

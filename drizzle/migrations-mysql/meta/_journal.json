@@ -29,6 +29,223 @@
       "when": 1793260802000,
       "tag": "0003_remote_content_ask",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1793280375889,
+      "tag": "0004_passkeys_and_step_up_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1793280376889,
+      "tag": "0005_feature_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1793280377889,
+      "tag": "0006_add_api_key_sha256",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "5",
+      "when": 1793280378891,
+      "tag": "0007_message_has_unsubscribe",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "5",
+      "when": 1793280379891,
+      "tag": "0008_conversation_notes",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "5",
+      "when": 1793280380891,
+      "tag": "0009_calendar_invitations",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "5",
+      "when": 1793280381891,
+      "tag": "0010_booking_confirmation_templates",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "5",
+      "when": 1793280382891,
+      "tag": "0011_message_invite_response",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "5",
+      "when": 1794516478573,
+      "tag": "0012_message_action_undo_claims",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "5",
+      "when": 1794516479573,
+      "tag": "0013_auto_update",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "5",
+      "when": 1794516479574,
+      "tag": "0014_security_hardening",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "5",
+      "when": 1794516479577,
+      "tag": "0015_masked_aliases",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "5",
+      "when": 1795027658151,
+      "tag": "0016_calendar_invite_complete",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "5",
+      "when": 1795027659151,
+      "tag": "0017_spam_strictness",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "5",
+      "when": 1795027660151,
+      "tag": "0018_promotions",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "5",
+      "when": 1795027661151,
+      "tag": "0019_promotion_sender_backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "5",
+      "when": 1795027662151,
+      "tag": "0020_app_password_usage",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "5",
+      "when": 1795027663151,
+      "tag": "0021_dav_enabled",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "5",
+      "when": 1795027664151,
+      "tag": "0022_dav_storage",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "5",
+      "when": 1795027665151,
+      "tag": "0023_email_suppressions",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "5",
+      "when": 1795027666151,
+      "tag": "0024_dmarc_reports",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "5",
+      "when": 1795027667151,
+      "tag": "0025_mta_sts_tls_rpt",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "5",
+      "when": 1795027668151,
+      "tag": "0026_contact_details",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "5",
+      "when": 1795027669151,
+      "tag": "0027_private_templates",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "5",
+      "when": 1795958110738,
+      "tag": "0028_primary_domain",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "5",
+      "when": 1795969515582,
+      "tag": "0029_domain_provider_states",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "5",
+      "when": 1795973610298,
+      "tag": "0030_domain_deletions",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "5",
+      "when": 1796004386183,
+      "tag": "0031_mcp_credentials",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "5",
+      "when": 1796004387183,
+      "tag": "0032_add_jmap_query_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "5",
+      "when": 1796004388183,
+      "tag": "0033_approve_own_sends",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "5",
+      "when": 1796004389183,
+      "tag": "0034_backup_restore_state",
+      "breakpoints": true
     }
   ]
 }

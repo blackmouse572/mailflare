@@ -11,7 +11,8 @@ import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useSelectedMailbox } from "@/components/mailbox-provider";
-import { authFetch } from "@/lib/auth/client";
+import { useMailboxSenderOptions } from "@/components/use-mailbox-sender-options";
+import { authFetch, AUTH_SESSION_CHANGED_EVENT } from "@/lib/auth/client";
 import { formatEmailAddress, getEmailAddress } from "@/lib/email/address";
 import { clearMessageDetailCache } from "@/lib/messages/detail-cache";
 import { useCompose } from "@/components/compose/compose-context";
@@ -25,6 +26,7 @@ import { FollowUpMenu } from "@/components/follow-ups/follow-up-menu";
 import { followUpOptionKey } from "@/components/follow-ups/follow-up-client-utils";
 import { formatScheduledSendTime } from "@/components/messages/scheduled-send-utils";
 import { buildSendFormData, fetchDraft, formatAttachmentSize } from "./utils";
+import { prepareUpload } from "@/lib/uploads/client";
 import { RecipientInput } from "./recipient-input";
 import { RichTextEditor } from "./rich-text-editor";
 import { ScheduleSendMenu } from "./schedule-send-menu";
@@ -39,7 +41,7 @@ import {
 	splitQuotedHtml,
 	textToHtml,
 } from "./rich-text-utils";
-import { headerToRecipients, isValidRecipient, recipientsToHeader } from "./recipient-utils";
+import { headerToRecipients, isValidRecipient, mergeRecipients, recipientsToHeader } from "./recipient-utils";
 import type { ComposeAttachment, ComposeStoredAttachment, ComposeThreading } from "./types";
 import type { ComposeAttachmentPolicy } from "./attachment-policy-types";
 
@@ -48,20 +50,27 @@ type Toast = { type: "success" | "error"; message: string } | null;
 export function ComposeForm({
 	mode = "page",
 	draftIdToLoad,
+	initialTo,
 	onClose,
 }: {
 	mode?: "page" | "popup";
 	draftIdToLoad?: string | null;
+	/** Recipients a fresh composer starts with, e.g. from the Contacts page. */
+	initialTo?: string[] | null;
 	onClose?: () => void;
 }) {
 	const { t } = useLanguage();
 	const router = useRouter();
 	const { showNotice, openDraftComposer, isCurrentNotice } = useCompose();
-	const { selectedMailbox, setSelectedMailbox, mailboxes } = useSelectedMailbox();
+	const { selectedMailbox: activeMailbox, setSelectedMailbox, mailboxes: mailboxOptions } = useSelectedMailbox();
+	const mailboxes = useMailboxSenderOptions(mailboxOptions, mailboxOptions.length > 0);
+	const selectedMailbox = mailboxes.find((mailbox) => mailbox.id === activeMailbox?.id) ?? activeMailbox;
 	const [draftId, setDraftId] = useState<string | null>(null);
+	const [saveFailed, setSaveFailed] = useState(false);
 	const [agentRevision, setAgentRevision] = useState<number | null>(null);
 	const [agentReview, setAgentReview] = useState<{ approvalId: string; snapshot: ReviewSnapshot } | null>(null);
-	const [to, setTo] = useState<string[]>([]);
+	// Recipients handed in by the caller (Contacts "Send email", etc.) seed a fresh composer.
+	const [to, setTo] = useState<string[]>(() => (draftIdToLoad ? [] : mergeRecipients([], initialTo ?? [])));
 	const [cc, setCc] = useState<string[]>([]);
 	const [bcc, setBcc] = useState<string[]>([]);
 	const [showCc, setShowCc] = useState(false);
@@ -161,17 +170,20 @@ export function ComposeForm({
 		}),
 		[mailboxes],
 	);
+	// Keep the sender on an address the mailbox can send as. A loaded draft's
+	// sender wins whenever it or the mailbox's addresses change.
+	const [prevSenderSync, setPrevSenderSync] = useState({ loadedDraftFrom, senderAddresses });
+	let nextFrom = selectedFrom;
+	if (loadedDraftFrom !== prevSenderSync.loadedDraftFrom || senderAddresses !== prevSenderSync.senderAddresses) {
+		setPrevSenderSync({ loadedDraftFrom, senderAddresses });
+		if (loadedDraftFrom && senderAddresses.includes(loadedDraftFrom)) nextFrom = loadedDraftFrom;
+	}
+	if (!senderAddresses.length) nextFrom = "";
+	else if (!senderAddresses.includes(nextFrom)) nextFrom = senderAddresses[0];
+	if (nextFrom !== selectedFrom) setSelectedFrom(nextFrom);
 	const fromAddr = selectedMailbox && selectedFrom
 		? formatEmailAddress(selectedFrom, selectedMailbox.displayName)
 		: "";
-
-	useEffect(() => {
-		if (!senderAddresses.length) {
-			setSelectedFrom("");
-			return;
-		}
-		if (!senderAddresses.includes(selectedFrom)) setSelectedFrom(senderAddresses[0]);
-	}, [selectedFrom, senderAddresses]);
 
 	useEffect(() => {
 		if (!toast) return;
@@ -183,6 +195,7 @@ export function ComposeForm({
 		if (!draftIdToLoad) return;
 
 		let cancelled = false;
+		// eslint-disable-next-line react-hooks/set-state-in-effect -- flags the fetch below as in flight; the signature and autosave effects rely on it flipping after the first commit.
 		setLoadingDraft(true);
 		fetchDraft(draftIdToLoad)
 			.then((draft) => {
@@ -239,11 +252,6 @@ export function ComposeForm({
 	}, [loadedDraftMailboxId, mailboxes, selectedMailbox?.id, setSelectedMailbox]);
 
 	useEffect(() => {
-		if (!loadedDraftFrom || !senderAddresses.includes(loadedDraftFrom)) return;
-		setSelectedFrom(loadedDraftFrom);
-	}, [loadedDraftFrom, senderAddresses]);
-
-	useEffect(() => {
 		if (loadingDraft) return;
 		const nextSignature = selectedMailbox?.signature ?? "";
 		setHtml((current) => applyMailboxSignatureHtml(current, previousSignature.current, nextSignature));
@@ -254,10 +262,23 @@ export function ComposeForm({
 		void pendingSave.current?.();
 	}, []);
 
+	// The signed-in account changed under this form: nothing typed here may be saved as the new one.
+	useEffect(() => {
+		function dropUnsavedWork() {
+			draftGeneration.current += 1;
+			pendingSave.current = null;
+			if (saveTimer.current) clearTimeout(saveTimer.current);
+		}
+		window.addEventListener(AUTH_SESSION_CHANGED_EVENT, dropUnsavedWork);
+		return () => window.removeEventListener(AUTH_SESSION_CHANGED_EVENT, dropUnsavedWork);
+	}, []);
+
 	useEffect(() => {
 		pendingSave.current = null;
 		const bodyContent = htmlToPlainText(html).trim();
-		const signatureOnly = bodyContent === (selectedMailbox?.signature?.trim() ?? "");
+		// Compare text with text: an HTML signature is stored as markup.
+		const signatureContent = htmlToPlainText(applyMailboxSignatureHtml("", "", selectedMailbox?.signature)).trim();
+		const signatureOnly = bodyContent === signatureContent;
 		const hasContent =
 			to.length > 0 || cc.length > 0 || bcc.length > 0 || subject.trim() || quotedHtml || attachments.length > 0 || (bodyContent && !signatureOnly);
 		if (!fromAddr || !hasContent || loadingDraft || reviewInProgressRef.current) return;
@@ -287,7 +308,8 @@ export function ComposeForm({
 					body: JSON.stringify(payload),
 				});
 				const data = (await res.json()) as { draft?: { id: string } };
-				if (!res.ok || !data.draft?.id) return;
+				if (!res.ok || !data.draft?.id) { setSaveFailed(true); return; }
+				setSaveFailed(false);
 				if (generation !== draftGeneration.current) {
 					if (!existingId) void authFetch(`/api/drafts/${data.draft.id}`, { method: "DELETE" });
 					return;
@@ -298,7 +320,8 @@ export function ComposeForm({
 				if (agentRevisionRef.current !== null || pending.length === 0) return;
 				const form = new FormData();
 				for (const attachment of pending) form.append("attachments", attachment.file);
-				const uploaded = await authFetch(`/api/drafts/${data.draft.id}/attachments`, { method: "POST", body: form });
+				const prepared = await prepareUpload(form);
+				const uploaded = await authFetch(`/api/drafts/${data.draft.id}/attachments`, { method: "POST", ...prepared });
 				const result = (await uploaded.json()) as { attachments?: ComposeStoredAttachment[]; error?: string };
 				if (!uploaded.ok) {
 					for (const attachment of pending) rejectedFiles.current.add(attachment.file);
@@ -308,7 +331,7 @@ export function ComposeForm({
 				for (const attachment of pending) uploadedFiles.current.add(attachment.file);
 				setStoredAttachments((current) => [...current, ...(result.attachments ?? [])]);
 				setAttachments((current) => current.filter((attachment) => !uploadedFiles.current.has(attachment.file)));
-			}).catch(() => {});
+			}).catch(() => { setSaveFailed(true); });
 			saveQueue.current = run;
 			return run;
 		};
@@ -363,7 +386,8 @@ export function ComposeForm({
 				if (attachments.length > 0) {
 					const form = new FormData();
 					for (const attachment of attachments) form.append("attachments", attachment.file);
-					const uploaded = await authFetch(`/api/drafts/${draftId}/attachments`, { method: "POST", body: form });
+					const prepared = await prepareUpload(form);
+					const uploaded = await authFetch(`/api/drafts/${draftId}/attachments`, { method: "POST", ...prepared });
 					const result = await uploaded.json() as { attachments?: ComposeStoredAttachment[]; error?: string };
 					if (!uploaded.ok) throw new Error(result.error || t("compose.error.draftAttachments"));
 					setStoredAttachments((current) => [...current, ...(result.attachments ?? [])]);
@@ -386,29 +410,27 @@ export function ComposeForm({
 			return;
 		}
 		let res: Response;
-		let data: SendResult & { error?: string };
+		let data: SendResult & { error?: string; code?: string; addresses?: string[] };
 		try {
-			res = await authFetch("/api/send", {
-				method: "POST",
-				body: buildSendFormData({
-					attachments: unsentAttachments,
-					from: fromAddr,
-					to: recipientsToHeader(to),
-					cc: recipientsToHeader(cc),
-					bcc: recipientsToHeader(bcc),
-					subject,
-					text: htmlToPlainText(fullHtml),
-					html: fullHtml,
-					mailboxId: selectedMailbox?.id,
-					threading: threading ?? undefined,
-					draftId,
-					scheduledAt,
-					undoSend: true,
-					trackOpens,
-					followUpDays,
-				}),
-			});
-			data = (await res.json()) as SendResult & { error?: string };
+			const prepared = await prepareUpload(buildSendFormData({
+				attachments: unsentAttachments,
+				from: fromAddr,
+				to: recipientsToHeader(to),
+				cc: recipientsToHeader(cc),
+				bcc: recipientsToHeader(bcc),
+				subject,
+				text: htmlToPlainText(fullHtml),
+				html: fullHtml,
+				mailboxId: selectedMailbox?.id,
+				threading: threading ?? undefined,
+				draftId: currentDraftId,
+				scheduledAt,
+				undoSend: true,
+				trackOpens,
+				followUpDays,
+			}));
+			res = await authFetch("/api/send", { method: "POST", ...prepared });
+			data = (await res.json()) as SendResult & { error?: string; code?: string; addresses?: string[] };
 		} catch {
 			setLoading(false);
 			setToast({ type: "error", message: t("compose.error.sendFailed") });
@@ -417,7 +439,11 @@ export function ComposeForm({
 		setLoading(false);
 
 		if (!res.ok) {
-			setToast({ type: "error", message: data.error ?? t("compose.error.sendFailed") });
+			// A suppressed recipient is the one send error with its own translated sentence.
+			const message = data.code === "SUPPRESSED_RECIPIENT" && data.addresses?.length
+				? t("compose.error.suppressed", { addresses: data.addresses.join(", ") })
+				: data.error ?? t("compose.error.sendFailed");
+			setToast({ type: "error", message });
 			return;
 		}
 
@@ -785,19 +811,20 @@ export function ComposeForm({
 	return (
 		<>
 			{agentReview && <SendReview approvalId={agentReview.approvalId} snapshot={agentReview.snapshot} onClose={() => { reviewInProgressRef.current = false; setAgentReview(null); }} onSent={() => { reviewInProgressRef.current = false; setAgentReview(null); if (onClose) dismiss(); else router.push("/sent"); }} />}
-			{mode === "popup" && modalMode && !minimized && <div className="fixed inset-0 z-40 bg-neutral-950/65" aria-hidden="true" />}
+			{mode === "popup" && modalMode && !minimized && <div className="fixed inset-0 z-40 bg-black/65 dark:bg-black/75" aria-hidden="true" />}
 			{toast && (
 				<div
 					role={toast.type === "error" ? "alert" : "status"}
 					className={cn(
-						"fixed right-6 top-6 z-[60] rounded-lg px-4 py-3 text-sm font-medium shadow-lg",
+						"fixed z-[60] max-w-[calc(100vw-3rem)] rounded-lg px-4 py-3 text-sm font-medium shadow-lg",
+						"inset-x-6 bottom-[max(5rem,calc(env(safe-area-inset-bottom,0px)+4.5rem))] md:bottom-6 md:[inset-inline-end:auto] md:[inset-inline-start:1.5rem]",
 						toast.type === "success" ? "bg-green-600 text-white" : "bg-red-600 text-white",
 					)}
 				>
 					{toast.message}
 				</div>
 			)}
-			<form onSubmit={onSubmit} className={cn(frameClass, closing && "compose-sheet-closing")} style={dragY ? { transform: `translateY(${dragY}px)`, transition: "none" } : undefined} ref={formRef} role={modalMode && !minimized ? "dialog" : mode === "popup" ? "region" : undefined} aria-modal={modalMode && !minimized || undefined} aria-label={mode === "popup" ? t("compose.dialogLabel") : undefined} onKeyDown={(event) => { if (modalMode && !minimized && event.key === "Escape") { event.preventDefault(); setModalMode(false); } }} onDragEnterCapture={minimized ? undefined : onFileDragEnter} onDragOverCapture={minimized ? undefined : onFileDragOver} onDragLeaveCapture={minimized ? undefined : onFileDragLeave} onDropCapture={minimized ? undefined : onFileDrop}>
+			<form onSubmit={onSubmit} className={cn(frameClass, closing && "compose-sheet-closing")} data-compose-surface={mode === "popup" ? "" : undefined} style={dragY ? { transform: `translateY(${dragY}px)`, transition: "none" } : undefined} ref={formRef} role={modalMode && !minimized ? "dialog" : mode === "popup" ? "region" : undefined} aria-modal={modalMode && !minimized || undefined} aria-label={mode === "popup" ? t("compose.dialogLabel") : undefined} onKeyDown={(event) => { if (modalMode && !minimized && event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); setModalMode(false); } }} onDragEnterCapture={minimized ? undefined : onFileDragEnter} onDragOverCapture={minimized ? undefined : onFileDragOver} onDragLeaveCapture={minimized ? undefined : onFileDragLeave} onDropCapture={minimized ? undefined : onFileDrop}>
 				{draggingFiles && !minimized && (
 					<div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center border-2 border-dashed border-blue-400 bg-blue-50/90 text-sm font-medium text-blue-700" aria-hidden="true">
 						{t("compose.dropFiles")}
@@ -813,7 +840,7 @@ export function ComposeForm({
 								? t("compose.title.reply")
 								: /^fwd?:/i.test(subject)
 									? t("compose.title.forward")
-									: draftId
+									: draftId && !saveFailed
 										? t("compose.title.saved")
 										: t("compose.title.new")}
 					</span>
@@ -856,6 +883,7 @@ export function ComposeForm({
 					value={to}
 					onChange={setTo}
 					placeholder={t("compose.toPlaceholder")}
+					mailboxId={selectedMailbox?.id}
 					required
 					autoFocus={!draftIdToLoad}
 					disabled={loadingDraft}
@@ -881,6 +909,7 @@ export function ComposeForm({
 						value={cc}
 						onChange={setCc}
 						placeholder={t("compose.ccPlaceholder")}
+						mailboxId={selectedMailbox?.id}
 						disabled={loadingDraft}
 						autoFocus={!loadingDraft && cc.length === 0}
 					/>
@@ -892,6 +921,7 @@ export function ComposeForm({
 						value={bcc}
 						onChange={setBcc}
 						placeholder={t("compose.bccPlaceholder")}
+						mailboxId={selectedMailbox?.id}
 						disabled={loadingDraft}
 						autoFocus={!loadingDraft && bcc.length === 0}
 					/>

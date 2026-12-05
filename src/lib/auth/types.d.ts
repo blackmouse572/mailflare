@@ -14,8 +14,11 @@ export type SessionUser = {
 	canManageMailboxes: boolean;
 	canManageDomains: boolean;
 	canManageUsers: boolean;
+	calendarEnabled: boolean;
+	driveEnabled: boolean;
 	keyboardShortcutsEnabled: boolean;
 	spamProtectionEnabled: boolean;
+	spamStrictness: "relaxed" | "normal" | "strict";
 	trashRetentionDays: number | null;
 	showFullRecipientAddresses: boolean;
 	remoteContentMode: "ask" | "new_sender" | "allow";

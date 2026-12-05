@@ -10,6 +10,9 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { ProgressiveAvatarImage } from "@/components/progressive-avatar-image";
 import { getAvatarColorStyle } from "@/lib/avatar-colors";
 import { useCurrentUser, clearCurrentUserCache } from "@/hooks/use-current-user";
+import { StepUpDialog } from "@/components/settings/step-up-dialog";
+import { loadSecurityStatus } from "@/components/settings/passkey-settings-utils";
+import type { SecurityStatus } from "@/components/settings/passkey-settings-types";
 import type { ManagedAccount } from "../types";
 import {
 	fetchManagedAccount,
@@ -30,11 +33,14 @@ export default function AccountPermissionsPage() {
 	const [transferTargetId, setTransferTargetId] = useState("");
 	const [transferOpen, setTransferOpen] = useState(false);
 	const [transferring, setTransferring] = useState(false);
+	const [adminSecurity, setAdminSecurity] = useState<SecurityStatus | null>(null);
+	const [pendingTransfer, setPendingTransfer] = useState(false);
 
 	useEffect(() => {
 		void fetchManagedAccount(id)
 			.then(setAccount)
 			.catch((error) => setMessage(error instanceof Error ? error.message : t("account.permissions.loadFailed")));
+		void loadSecurityStatus().then(setAdminSecurity).catch(() => undefined);
 	}, [id, t]);
 
 	const isPrimary = !!account?.canChangeRole;
@@ -56,6 +62,8 @@ export default function AccountPermissionsPage() {
 		setMessage(null);
 		try {
 			await saveManagedAccount(account);
+			// Editing your own flags changes what your navigation shows; drop the cached user.
+			if (currentUser?.id === account.id) clearCurrentUserCache();
 			setMessage(t("account.permissions.updated"));
 		} catch (error) {
 			setMessage(error instanceof Error ? error.message : t("account.permissions.updateFailed"));
@@ -64,12 +72,12 @@ export default function AccountPermissionsPage() {
 		}
 	}
 
-	async function confirmTransfer() {
+	async function confirmTransfer(stepUpToken: string) {
 		if (!transferTarget) return;
 		setTransferring(true);
 		setMessage(null);
 		try {
-			await transferPrimaryAdmin(transferTarget.id);
+			await transferPrimaryAdmin(transferTarget.id, stepUpToken);
 			clearCurrentUserCache();
 			setTransferOpen(false);
 			// A full reload drops the stale cached session so the navigation reflects the new role.
@@ -167,6 +175,44 @@ export default function AccountPermissionsPage() {
 					</tbody>
 				</table>
 			</div>
+			<section className="overflow-hidden rounded-3xl bg-white">
+				<div className="border-b border-neutral-100 bg-neutral-50 px-5 py-3">
+					<h2 className="text-xs font-semibold uppercase tracking-wide text-neutral-500">{t("account.permissions.features")}</h2>
+					<p className="mt-1 text-xs text-neutral-500">{t("account.permissions.featuresHint")}</p>
+				</div>
+				<table className="w-full text-left">
+					<tbody className="divide-y divide-neutral-100">
+						<tr>
+							<td className="px-5 py-4">
+								<p className="text-sm font-semibold text-neutral-900">{t("account.calendar")}</p>
+								<p className="mt-1 text-xs text-neutral-500">{t("account.permissions.calendarHint")}</p>
+							</td>
+							<td className="w-28 px-5 py-4 text-center">
+								<Checkbox
+									aria-label={t("account.permissions.allowCalendar")}
+									checked={account?.calendarEnabled ?? true}
+									disabled={!account || !editable}
+									onChange={(event) => account && setAccount({ ...account, calendarEnabled: event.target.checked })}
+								/>
+							</td>
+						</tr>
+						<tr>
+							<td className="px-5 py-4">
+								<p className="text-sm font-semibold text-neutral-900">{t("account.drive")}</p>
+								<p className="mt-1 text-xs text-neutral-500">{t("account.permissions.driveHint")}</p>
+							</td>
+							<td className="w-28 px-5 py-4 text-center">
+								<Checkbox
+									aria-label={t("account.permissions.allowDrive")}
+									checked={account?.driveEnabled ?? true}
+									disabled={!account || !editable}
+									onChange={(event) => account && setAccount({ ...account, driveEnabled: event.target.checked })}
+								/>
+							</td>
+						</tr>
+					</tbody>
+				</table>
+			</section>
 			{editable && (
 				<Button onClick={() => void savePermissions()} disabled={saving}>
 					{saving ? t("common.saving") : t("account.permissions.save")}
@@ -232,12 +278,33 @@ export default function AccountPermissionsPage() {
 						<DialogClose asChild>
 							<Button variant="outline" disabled={transferring}>{t("common.cancel")}</Button>
 						</DialogClose>
-						<Button disabled={transferring || !transferTarget} onClick={() => void confirmTransfer()}>
+						<Button
+							disabled={transferring || !transferTarget}
+							onClick={() => {
+								setTransferOpen(false);
+								setPendingTransfer(true);
+							}}
+						>
 							{transferring ? t("account.permissions.transferring") : t("account.permissions.confirmTransfer")}
 						</Button>
 					</div>
 				</DialogContent>
 			</Dialog>
+
+			<StepUpDialog
+				open={pendingTransfer}
+				hasPassword={adminSecurity?.passwordSet ?? true}
+				hasPasskey={(adminSecurity?.passkeys.length ?? 0) > 0}
+				requireSecondFactor={adminSecurity?.requireSecondFactor ?? false}
+				totpEnabled={adminSecurity?.totpEnabled ?? false}
+				action="admin.transfer_primary"
+				targetUserId={transferTarget?.id}
+				onOpenChange={(open) => !open && setPendingTransfer(false)}
+				onAuthorized={async (token) => {
+					await confirmTransfer(token);
+					setPendingTransfer(false);
+				}}
+			/>
 		</div>
 	);
 }

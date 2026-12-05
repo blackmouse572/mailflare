@@ -7,6 +7,8 @@ import type { DriveCrumb, DriveRole, DriveRow } from "./types";
  * file at about 640 GB. Lowering the part size shrinks that cap; raising it needs a plan with larger request bodies.
  */
 export const DRIVE_PART_BYTES = 64 * 1024 * 1024;
+/** On Vercel a part is read back from storage into a function's memory, so it is smaller. */
+export const DRIVE_VERCEL_PART_BYTES = 16 * 1024 * 1024;
 /** How long an interrupted upload can be resumed. The bucket should be set to abort incomplete multipart uploads after about as long. */
 export const DRIVE_UPLOAD_RESUME_MS = 3 * 24 * 60 * 60 * 1000;
 export const DRIVE_MAX_PARTS = 10_000;
@@ -16,7 +18,7 @@ export const DRIVE_MAX_DEPTH = 64;
 
 export function normalizeDriveName(value: unknown): string | null {
 	if (typeof value !== "string") return null;
-	const name = value.replace(/[\u0000-\u001f/\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, DRIVE_MAX_NAME_LENGTH);
+	const name = value.replace(/[\u0000-\u001f/\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, DRIVE_MAX_NAME_LENGTH).replace(/[\ud800-\udbff]$/, "");
 	return name && name !== "." && name !== ".." ? name : null;
 }
 
@@ -42,6 +44,10 @@ export function formatDriveSize(bytes: number): string {
 }
 
 export function driveContentDisposition(filename: string, inline: boolean): string {
-	const ascii = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
-	return `${inline ? "inline" : "attachment"}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+	// A stored name can hold half a surrogate pair (older names were cut at 255 units), which encodeURIComponent rejects.
+	const name = filename.toWellFormed();
+	const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\%]/g, "_");
+	// RFC 5987 attr-chars exclude ' ( ) *, which encodeURIComponent leaves as they are.
+	const encoded = encodeURIComponent(name).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+	return `${inline ? "inline" : "attachment"}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }

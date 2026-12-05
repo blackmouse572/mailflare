@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BellRing, Check } from "@/components/icons";
 import { useLanguage } from "@/components/language-provider";
+import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { DueFollowUp } from "@/lib/follow-ups/types";
 import { formatUserDate } from "@/lib/time/utils";
@@ -11,7 +12,7 @@ import { FollowUpMenu } from "./follow-up-menu";
 import { fetchDueFollowUps, FOLLOW_UPS_CHANGED_EVENT, updateDueFollowUp } from "./follow-up-client-utils";
 
 const DATE_FORMAT: Intl.DateTimeFormatOptions = { month: "short", day: "2-digit" };
-const ACTION_CLASS = "rounded-md p-1.5 text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900";
+const ACTION_CLASS = "text-neutral-500 hover:text-neutral-900";
 
 /** Sent messages still waiting for a reply after their reminder came due, pinned above the inbox. */
 export function DueFollowUps({ mailboxId }: { mailboxId?: string | null }) {
@@ -19,17 +20,37 @@ export function DueFollowUps({ mailboxId }: { mailboxId?: string | null }) {
 	const [items, setItems] = useState<DueFollowUp[]>([]);
 	const [failed, setFailed] = useState(false);
 
+	const latestRequest = useRef(0);
+
 	const load = useCallback(() => {
-		void fetchDueFollowUps(mailboxId).then(setItems).catch(() => undefined);
+		// Only the newest request may set state, so a slow response for a previous mailbox is dropped.
+		const request = ++latestRequest.current;
+		void fetchDueFollowUps(mailboxId)
+			.then((next) => { if (request === latestRequest.current) setItems(next); })
+			.catch(() => undefined);
 	}, [mailboxId]);
 
 	useEffect(() => {
+		let timer: number | null = null;
+		function scheduleLoad() {
+			if (document.visibilityState !== "visible") return;
+			if (timer) window.clearTimeout(timer);
+			timer = window.setTimeout(() => {
+				timer = null;
+				load();
+			}, 150);
+		}
+		function onMessagesChanged(event: Event) {
+			if ((event as CustomEvent<{ kind?: string }>).detail?.kind === "read") return;
+			scheduleLoad();
+		}
 		load();
 		window.addEventListener(FOLLOW_UPS_CHANGED_EVENT, load);
-		window.addEventListener("mailflare:messages-changed", load);
+		window.addEventListener("mailflare:messages-changed", onMessagesChanged);
 		return () => {
 			window.removeEventListener(FOLLOW_UPS_CHANGED_EVENT, load);
-			window.removeEventListener("mailflare:messages-changed", load);
+			window.removeEventListener("mailflare:messages-changed", onMessagesChanged);
+			if (timer) window.clearTimeout(timer);
 		};
 	}, [load]);
 
@@ -60,16 +81,16 @@ export function DueFollowUps({ mailboxId }: { mailboxId?: string | null }) {
 						</Link>
 						<FollowUpMenu
 							trigger={
-								<button type="button" aria-label={t("followUp.remindAgain")} className={ACTION_CLASS}>
+								<Button type="button" variant="round" size="round" aria-label={t("followUp.remindAgain")} className={ACTION_CLASS}>
 									<BellRing className="h-4 w-4" />
-								</button>
+								</Button>
 							}
 							onPick={(days) => update(item.id, { action: "snooze", days })}
 						/>
 						<Tooltip label={t("followUp.done")}>
-							<button type="button" aria-label={t("followUp.done")} onClick={() => update(item.id, { action: "dismiss" })} className={ACTION_CLASS}>
+							<Button type="button" variant="round" size="round" aria-label={t("followUp.done")} onClick={() => update(item.id, { action: "dismiss" })} className={ACTION_CLASS}>
 								<Check className="h-4 w-4" />
-							</button>
+							</Button>
 						</Tooltip>
 					</li>
 				))}

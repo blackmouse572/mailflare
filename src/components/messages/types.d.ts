@@ -24,18 +24,36 @@ export type MessageListRowProps = {
 	config: MessageFolderConfig;
 	selected: boolean;
 	active?: boolean;
+	opening?: boolean;
 	compact?: boolean;
 	currentAccountName?: string;
 	onSelectedChange: (messageId: string, selected: boolean) => void;
 	onMessageAction: (messageId: string, action: RowMessageAction) => Promise<void>;
-	dragMessageIds: string[];
+	onOpening?: (messageId: string) => void;
+	onSnoozeChange?: (messageId: string, snoozed: boolean) => void;
+	showCompactRowActions?: boolean;
+	dragMessageIds?: string[];
+	todayKey: string;
+	/** The row mailbox's Promotions mode when it is on; undefined means off. */
+	promotionMode?: "show" | "separate";
+	/** Offer "Move to Promotions / Inbox" on this row. */
+	canMovePromotions?: boolean;
 };
 
-export type RowMessageAction = "archive" | "trash" | "read" | "unread";
+export type RowMessageAction = "archive" | "trash" | "read" | "unread" | "inbox" | "delete";
 
 export type MessageListRowActionsProps = {
 	message: Message;
+	/** Folder being listed; archived, spam and trash use a different primary action. */
+	folder: MessageFolder;
+	folderId?: string;
 	onAction: (action: RowMessageAction) => Promise<void>;
+	/** Tighter rail for the split-view message list. */
+	compact?: boolean;
+	onSnoozeChange?: (messageId: string, snoozed: boolean) => void;
+	/** Where "Move to ..." would send this message; undefined hides the action (Promotions off, no full access, wrong folder). */
+	promotionTarget?: "promotions" | "inbox";
+	onPromotionMove?: () => void;
 };
 
 export type MessageFolderPageProps = {
@@ -49,9 +67,12 @@ export type MessageSplitLayoutProps = {
 	config: MessageFolderConfig;
 };
 
+export type EmptyMessagePaneProps = {
+	folder: MessageFolder;
+};
+
 export type MessageListVisibility = {
 	visible: boolean;
-	toggle: () => void;
 	singleColumn: boolean;
 	backHref: string;
 	backLabel: string;
@@ -68,7 +89,7 @@ export type BulkMessageToolbarProps = {
 	folder?: MessageFolder;
 };
 
-export type SelectedMessage = Pick<Message, "id" | "read">;
+export type SelectedMessage = Pick<Message, "id" | "read" | "threadMessageIds">;
 
 export type MessageListStateControl = {
 	selectedMessages: SelectedMessage[];
@@ -83,12 +104,6 @@ export type BulkMessageActionBarProps = {
 	folder?: MessageFolder;
 	selectedMessages: SelectedMessage[];
 	onClearSelection: () => void;
-};
-
-export type PageRange = {
-	start: number;
-	end: number;
-	total: number;
 };
 
 export type EmailPageTitleInput = {

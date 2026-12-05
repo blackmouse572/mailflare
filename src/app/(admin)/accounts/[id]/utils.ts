@@ -1,4 +1,5 @@
 import { authFetch } from "@/lib/auth/client";
+import { requestError } from "@/lib/http/client-error";
 import { appendOptimizedAvatar } from "@/lib/avatar-upload-client";
 import type {
 	AccountDetail,
@@ -110,9 +111,11 @@ export async function fetchManagedAccount(accountId: string): Promise<ManagedAcc
 	return data.account;
 }
 
-export async function saveManagedAccount(account: ManagedAccount): Promise<void> {
+export async function saveManagedAccount(account: ManagedAccount, stepUpToken?: string): Promise<void> {
 	const response = await authFetch(`/api/accounts/${account.id}`, {
 		method: "PATCH",
+		// With a proof attached, a 401 means the proof was refused, not that the session ended.
+		redirectOnUnauthorized: !stepUpToken,
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({
 			name: account.name,
@@ -121,12 +124,15 @@ export async function saveManagedAccount(account: ManagedAccount): Promise<void>
 			canManageMailboxes: account.canManageMailboxes,
 			canManageDomains: account.canManageDomains,
 			canManageUsers: account.canManageUsers,
+			calendarEnabled: account.calendarEnabled,
+			driveEnabled: account.driveEnabled,
 			forwardingEmail: account.forwardingEmail,
 			password: account.newPassword || undefined,
+			stepUpToken,
 		}),
 	});
-	const data = (await response.json()) as { error?: string };
-	if (!response.ok) throw new Error(data.error ?? "Unable to update account");
+	const data = (await response.json()) as { error?: string; code?: string };
+	if (!response.ok) throw requestError(data, "Unable to update account");
 }
 
 export type TransferCandidate = {
@@ -150,10 +156,14 @@ export async function fetchTransferCandidates(): Promise<TransferCandidate[]> {
 	}));
 }
 
-export async function transferPrimaryAdmin(accountId: string): Promise<void> {
-	const response = await authFetch(`/api/accounts/${accountId}/transfer-primary`, { method: "POST" });
-	const data = (await response.json()) as { error?: string };
-	if (!response.ok) throw new Error(data.error ?? "Unable to transfer the primary admin role");
+export async function transferPrimaryAdmin(accountId: string, stepUpToken: string): Promise<void> {
+	const response = await authFetch(`/api/accounts/${accountId}/transfer-primary`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ stepUpToken }),
+	});
+	const data = (await response.json()) as { error?: string; code?: string };
+	if (!response.ok) throw requestError(data, "Unable to transfer the primary admin role");
 }
 
 export async function uploadManagedAccountAvatar(accountId: string, file: File): Promise<void> {

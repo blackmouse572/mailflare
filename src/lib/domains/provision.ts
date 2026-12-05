@@ -7,18 +7,18 @@ import {
 	ensureEmailRoutingCatchAllToWorker,
 	getEmailRoutingCatchAll,
 } from "@/lib/domains/catch-all-routing";
-import { isZoneApex } from "@/lib/domains/utils";
-import { hasCloudflareCredentials, isNodeRuntime } from "@/lib/runtime";
+import { isZoneApex, normalizeHostname } from "@/lib/domains/utils";
+import { hasCloudflareCredentials, isOffWorkers } from "@/lib/runtime";
 import type { DomainProvisioningChanges, DomainProvisioningResult } from "@/lib/domains/types";
 import { removeMxRecords } from "@/lib/domains/mx-records";
 import { rollbackDomainProvisioning } from "@/lib/domains/rollback";
 import { ensureSendingSubdomain } from "@/lib/domains/sending-subdomain";
 
-/** Node/Docker has no Email Worker; a catch-all PUT to one 404s (CF 2016). */
+/** Node/Docker and Vercel have no Email Worker; a catch-all PUT to one 404s (CF 2016). */
 export function shouldBindEmailCatchAllToWorker(
 	env?: Pick<CloudflareEnv, "MAILFLARE_RUNTIME">,
 ): boolean {
-	return !isNodeRuntime(env);
+	return !isOffWorkers(env);
 }
 
 /**
@@ -37,7 +37,7 @@ export async function provisionDomainOnCloudflare(
 	hostname: string,
 	options?: { enableRouting?: boolean; enableSending?: boolean; replaceMxRecords?: boolean; skipDns?: boolean },
 ): Promise<DomainProvisioningResult> {
-	const normalized = hostname.toLowerCase().trim();
+	const normalized = normalizeHostname(hostname);
 	if (options?.skipDns || !hasCloudflareCredentials(env)) {
 		// Nothing to provision: the operator points MX at this server themselves,
 		// or chose to skip DNS for now.

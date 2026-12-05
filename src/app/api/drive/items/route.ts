@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, or } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { driveItems, driveShares } from "@/db/schema";
 import { newId } from "@/lib/ids";
@@ -9,7 +9,7 @@ import { driveTypesCondition, parseDriveCategories } from "@/lib/drive/categorie
 import { listDriveAttachments } from "@/lib/drive/attachments";
 import { getDriveStorageLimit, getDriveStorageUsed } from "@/lib/drive/storage";
 import type { DriveRole } from "@/lib/drive/types";
-import { escapeLike } from "@/db/sql";
+import { containsLike } from "@/db/sql";
 
 export async function GET(request: Request) {
 	const auth = await authorizeDrive(request);
@@ -47,7 +47,8 @@ export async function GET(request: Request) {
 			.where(and(eq(driveShares.userId, user.id), isNull(driveItems.trashedAt), isNull(driveItems.uploadId), typeFilter))
 			.orderBy(desc(driveShares.createdAt));
 		const roles = new Map(rows.map((row) => [row.item.id, row.role as DriveRole]));
-		return respond(await toDriveItemDtos(db, rows.map((row) => row.item), user.id, (row) => roles.get(row.id) ?? "view"), { role: "view" });
+		const visible = await withoutTrashedAncestors(db, rows.map((row) => row.item));
+		return respond(await toDriveItemDtos(db, visible, user.id, (row) => roles.get(row.id) ?? "view"), { role: "view" });
 	}
 
 	if (view === "trash") {
@@ -63,7 +64,7 @@ export async function GET(request: Request) {
 		return respond(await toDriveItemDtos(db, await withoutTrashedAncestors(db, rows), user.id), { role: "owner" });
 	}
 	const conditions = [eq(driveItems.ownerId, user.id), isNull(driveItems.trashedAt), isNull(driveItems.uploadId)];
-	if (query) conditions.push(sql`${driveItems.name} like ${`%${escapeLike(query)}%`} escape '!'`);
+	if (query) conditions.push(containsLike(driveItems.name, query));
 	else conditions.push(isNull(driveItems.parentId));
 	if (typeFilter) conditions.push(typeFilter);
 	const rows = await db.select().from(driveItems).where(and(...conditions)).orderBy(desc(driveItems.updatedAt)).limit(query ? 200 : 1000);

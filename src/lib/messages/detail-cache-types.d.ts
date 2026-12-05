@@ -1,7 +1,8 @@
-import type { Message } from "@/hooks/types";
+import type { Message, ThreadMessage } from "@/hooks/types";
 
 export type CachedMessageDetail = {
 	message?: Message;
+	thread?: ThreadMessage[];
 	body?: { htmlBody: string | null; textBody: string | null } | null;
 	attachments?: Array<{
 		contentId: string | null;
@@ -13,6 +14,7 @@ export type CachedMessageDetail = {
 		type: string;
 	}>;
 	unsubscribeUrl?: string | null;
+	unsubscribeViaBody?: string | null;
 	scheduledAt?: string | null;
 	error?: string;
 };

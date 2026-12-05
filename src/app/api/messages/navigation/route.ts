@@ -1,16 +1,19 @@
 import { NextResponse } from "next/server";
-import { and, desc, eq, gt, inArray, isNull, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
+import type { AppDatabase } from "@/db";
 import { scheduledMessageCondition } from "@/lib/email/scheduled";
+import { draftsVisibleTo } from "@/lib/email/draft-access";
 import { getDb } from "@/db";
 import { messages } from "@/db/schema";
 import { getCurrentUser } from "@/lib/auth/cookies";
 import { getEnv } from "@/lib/cloudflare";
+import { categoryScopeCondition } from "@/lib/promotions/settings";
 import { getMailboxAccessLevel, listAccessibleMailboxIds } from "@/lib/mailboxes/access";
 import type { MessageFolder } from "@/hooks/types";
 import type { MessageNavigationEntry } from "./types";
 
-const folders: MessageFolder[] = ["inbox", "starred", "snoozed", "sent", "scheduled", "archived", "spam", "trash"];
+const folders: MessageFolder[] = ["inbox", "promotions", "starred", "snoozed", "sent", "scheduled", "archived", "spam", "trash"];
 
 export async function GET(request: Request) {
 	const env = getEnv();
@@ -26,18 +29,27 @@ export async function GET(request: Request) {
 	const mailboxId = params.get("mailboxId");
 	const folderId = params.get("folderId");
 	const grouped = params.get("group") === "thread";
+	const around = params.get("around");
+	const windowSize = Math.min(Math.max(Number(params.get("limit") ?? 250) || 250, 25), 1000);
+	if (folder === "promotions" && folderId) return NextResponse.json({ error: "Invalid folder" }, { status: 400 });
 	const db = getDb(env);
 	const conditions: SQL[] = [];
+	// The mailboxes the request can see: the promotions modes below are looked up for exactly these.
+	let scope: string[] = [];
 	if (mailboxId) {
 		const access = await getMailboxAccessLevel(db, user, mailboxId);
 		if (!access?.canRead) return NextResponse.json({ error: "Mailbox not found" }, { status: 404 });
 		conditions.push(eq(messages.mailboxId, mailboxId));
+		scope = [mailboxId];
 	} else {
 		const accessibleIds = await listAccessibleMailboxIds(db, user);
+		scope = accessibleIds;
 		conditions.push(accessibleIds.length > 0
 			? inArray(messages.mailboxId, accessibleIds)
 			: eq(messages.userId, user.id));
 	}
+
+	conditions.push(draftsVisibleTo(user.id));
 
 	if (folder === "inbox") {
 		conditions.push(eq(messages.direction, "inbound"));
@@ -45,7 +57,15 @@ export async function GET(request: Request) {
 		if (!folderId) {
 			conditions.push(isNull(messages.folderId));
 			conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
+			// Same predicate as the list, so reader prev/next never steps onto a row the list hides.
+			const hidden = await categoryScopeCondition(db, scope, "inbox");
+			if (hidden) conditions.push(hidden);
 		}
+	} else if (folder === "promotions") {
+		conditions.push(eq(messages.status, "received"));
+		conditions.push(isNull(messages.folderId));
+		conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
+		conditions.push((await categoryScopeCondition(db, scope, "promotions"))!);
 	} else if (folder === "starred") {
 		conditions.push(eq(messages.starred, true));
 	} else if (folder === "snoozed") {
@@ -62,12 +82,7 @@ export async function GET(request: Request) {
 	}
 	if (folderId) conditions.push(eq(messages.folderId, folderId));
 
-	const rows = await db.select({
-		id: messages.id,
-		read: messages.read,
-		direction: messages.direction,
-		threadId: messages.threadId,
-	}).from(messages).where(and(...conditions)).orderBy(desc(messages.createdAt), desc(messages.id));
+	const { rows, hasNewer, hasOlder } = await loadNavigationRows(db, conditions, around, windowSize);
 
 	const entries: MessageNavigationEntry[] = [];
 	if (grouped) {
@@ -88,5 +103,80 @@ export async function GET(request: Request) {
 		}
 	}
 
-	return NextResponse.json({ messages: entries });
+	return NextResponse.json({ messages: entries, hasNewer, hasOlder });
+}
+
+const NAV_COLUMNS = {
+	id: messages.id,
+	read: messages.read,
+	direction: messages.direction,
+	threadId: messages.threadId,
+};
+
+type NavigationRow = {
+	id: string;
+	read: boolean;
+	direction: "inbound" | "outbound";
+	threadId: string | null;
+};
+
+type NavigationRows = {
+	rows: NavigationRow[];
+	hasNewer: boolean;
+	hasOlder: boolean;
+};
+
+async function loadNavigationRows(
+	db: AppDatabase,
+	conditions: SQL[],
+	around: string | null,
+	windowSize: number,
+): Promise<NavigationRows> {
+	const base = and(...conditions);
+	const fullList = async (): Promise<NavigationRows> => ({
+		rows: await db
+			.select(NAV_COLUMNS)
+			.from(messages)
+			.where(base)
+			.orderBy(desc(messages.createdAt), desc(messages.id)),
+		hasNewer: false,
+		hasOlder: false,
+	});
+	if (!around) return fullList();
+
+	const [anchor] = await db
+		.select({ id: messages.id, createdAt: messages.createdAt })
+		.from(messages)
+		.where(and(base, eq(messages.id, around)))
+		.limit(1);
+	if (!anchor) return fullList();
+
+	const newer = or(
+		gt(messages.createdAt, anchor.createdAt),
+		and(eq(messages.createdAt, anchor.createdAt), gt(messages.id, anchor.id)),
+	)!;
+	const olderOrAnchor = or(
+		lt(messages.createdAt, anchor.createdAt),
+		and(eq(messages.createdAt, anchor.createdAt), lte(messages.id, anchor.id)),
+	)!;
+	const [newerRows, olderRows] = await Promise.all([
+		db.select(NAV_COLUMNS).from(messages)
+			.where(and(base, newer))
+			.orderBy(asc(messages.createdAt), asc(messages.id))
+			.limit(windowSize + 1),
+		db.select(NAV_COLUMNS).from(messages)
+			.where(and(base, olderOrAnchor))
+			.orderBy(desc(messages.createdAt), desc(messages.id))
+			.limit(windowSize + 2),
+	]);
+	const hasNewer = newerRows.length > windowSize;
+	const hasOlder = olderRows.length > windowSize + 1;
+	const nearerNewer = hasNewer ? newerRows.slice(0, windowSize) : newerRows;
+	const nearerOlder = hasOlder ? olderRows.slice(0, windowSize + 1) : olderRows;
+	// Newest-first: newer rows reversed, the anchor, then older rows.
+	return {
+		rows: [...nearerNewer.reverse(), ...nearerOlder],
+		hasNewer,
+		hasOlder,
+	};
 }

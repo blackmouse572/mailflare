@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useState } from "react";
 import { useLanguage } from "@/components/language-provider";
 import { useSelectedMailbox } from "@/components/mailbox-provider";
 import { Button } from "@/components/ui/button";
@@ -12,36 +13,38 @@ import type { MailboxAutoReplySettings } from "./types";
 import { updateMailboxAutoReply } from "./utils";
 import { Switch } from "../ui/switch";
 
-const defaultSettings: MailboxAutoReplySettings = {
-  enabled: false,
-  subject: "Out of office",
-  body: "",
-};
-
 export function MailboxAutoReplyForm() {
   const { t } = useLanguage();
   const { selectedMailbox, setSelectedMailbox, isLoading } =
     useSelectedMailbox();
-  const [settings, setSettings] = useState(defaultSettings);
-  const [savedSettings, setSavedSettings] = useState(defaultSettings);
+  const mailboxSettings: MailboxAutoReplySettings = {
+    enabled: selectedMailbox?.autoReplyEnabled ?? false,
+    subject: selectedMailbox?.autoReplySubject ?? "Out of office",
+    body: selectedMailbox?.autoReplyBody ?? "",
+  };
+  const mailboxKey = {
+    id: selectedMailbox?.id,
+    enabled: selectedMailbox?.autoReplyEnabled,
+    subject: selectedMailbox?.autoReplySubject,
+    body: selectedMailbox?.autoReplyBody,
+  };
+  const [settings, setSettings] = useState(mailboxSettings);
+  const [savedSettings, setSavedSettings] = useState(mailboxSettings);
   const [status, setStatus] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [syncedMailbox, setSyncedMailbox] = useState(mailboxKey);
 
-  useEffect(() => {
-    const nextSettings = {
-      enabled: selectedMailbox?.autoReplyEnabled ?? false,
-      subject: selectedMailbox?.autoReplySubject ?? "Out of office",
-      body: selectedMailbox?.autoReplyBody ?? "",
-    };
-    setSettings(nextSettings);
-    setSavedSettings(nextSettings);
+  if (
+    syncedMailbox.id !== mailboxKey.id ||
+    syncedMailbox.enabled !== mailboxKey.enabled ||
+    syncedMailbox.subject !== mailboxKey.subject ||
+    syncedMailbox.body !== mailboxKey.body
+  ) {
+    setSyncedMailbox(mailboxKey);
+    setSettings(mailboxSettings);
+    setSavedSettings(mailboxSettings);
     setStatus(null);
-  }, [
-    selectedMailbox?.id,
-    selectedMailbox?.autoReplyEnabled,
-    selectedMailbox?.autoReplySubject,
-    selectedMailbox?.autoReplyBody,
-  ]);
+  }
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -73,7 +76,18 @@ export function MailboxAutoReplyForm() {
   }
 
   if (isLoading)
-    return <p className="text-sm text-neutral-500">{t("settings.signature.loadingInbox")}</p>;
+    return (
+      <div className="space-y-4">
+        <div className="flex items-start gap-3 rounded-xl bg-neutral-50 p-4">
+          <span className="flex-1 space-y-2">
+            <Skeleton className="h-4 w-56" />
+            <span className="block text-sm text-neutral-500">{t("settings.autoReply.limit")}</span>
+          </span>
+          <Skeleton className="h-6 w-11 rounded-full" />
+        </div>
+        <Button type="button" disabled>{t("settings.autoReply.save")}</Button>
+      </div>
+    );
   if (!selectedMailbox)
     return (
       <p className="text-sm text-neutral-500">
@@ -130,19 +144,20 @@ export function MailboxAutoReplyForm() {
               disabled={!canManage || saving}
             />
           </div>
-          <div className="flex items-center gap-3">
-            <Button type="submit" disabled={!canManage || saving || !changed}>
-              {saving ? t("common.saving") : t("settings.autoReply.save")}
-            </Button>
-            {!canManage && (
-              <p className="text-sm text-neutral-500">
-                {t("settings.autoReply.needFullAccess")}
-              </p>
-            )}
-            {status && <p role="status" className="text-sm text-neutral-500">{status}</p>}
-          </div>
         </>
       )}
+      {/* Outside the block above, so switching auto-reply off can be saved too. */}
+      <div className="flex items-center gap-3">
+        <Button type="submit" disabled={!canManage || saving || !changed}>
+          {saving ? t("common.saving") : t("settings.autoReply.save")}
+        </Button>
+        {!canManage && (
+          <p className="text-sm text-neutral-500">
+            {t("settings.autoReply.needFullAccess")}
+          </p>
+        )}
+        {status && <p role="status" className="text-sm text-neutral-500">{status}</p>}
+      </div>
     </form>
   );
 }

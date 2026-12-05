@@ -1,24 +1,31 @@
 "use client";
 
-import { createElement, useState, useMemo, useCallback, useRef } from "react";
-import { useRouter } from "next/navigation";
-import { Archive, Ban, BellOff, Clock, FileCode2, Forward, Mail, MailOpen, MoreVertical, Reply, ReplyAll, ShieldAlert, Trash2 } from "@/components/icons";
+import { createElement, useCallback, useMemo, useState } from "react";
+import { confirmDestructive, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, Toolbar, ToolbarOverflow, type ToolbarAction } from "@/design-system";
+import { usePathname, useRouter } from "next/navigation";
+import { Archive, ArchiveRestore, Ban, BellOff, Clock, FileCode2, Forward, Inbox, Mail, MailOpen, Note, Reply, ReplyAll, ShieldAlert, ShieldCheck, Tag, Trash2 } from "@/components/icons";
 import { useLanguage } from "@/components/language-provider";
+import { useSelectedMailbox } from "@/components/mailbox-provider";
+import { useMessageCounts } from "@/hooks/use-message-counts";
+import { moveMessagesToCategory } from "@/lib/promotions/move-client";
+import { canMoveCategory, moveLeavesFolder, moveTargetFor, readerFolderOf } from "@/lib/promotions/move-utils";
 import { useCompose } from "@/components/compose/compose-context";
 import { MessageSourceDialog } from "@/components/messages/message-source-dialog";
-import { useDismissible } from "@/components/use-dismissible";
 import { useMessageListVisibility } from "@/components/messages/message-list-visibility";
+import { useAutoAdvance } from "@/components/messages/message-detail-navigation";
+import { useConversationNotes } from "@/components/messages/conversation-notes-context";
 import { MessageSnoozeDialog } from "./message-snooze-dialog";
-import { useIsMobile } from "@/components/sidebar-mobile-utils";
+import { requestUnsubscribe } from "@/components/messages/unsubscribe-button-utils";
 import { useHotkeys, useShortcuts } from "@/components/shortcuts";
-import { Button } from "@/components/ui/button";
-import { Tooltip } from "@/components/ui/tooltip";
 import type { BulkMessageAction } from "@/app/api/messages/bulk/types";
 import type { MessageActionsProps, ReplyMode } from "./types";
 import { getPermanentDeleteConfirmText, PartialDeleteError, supportsPermanentDelete } from "@/lib/messages/permanent-delete-utils";
 import {
 	confirmTrashWithoutUnsubscribe,
 	blockMessageContact,
+	canBlockSenderDomain,
+	getBlockErrorKey,
+	getSenderDomain,
 	createForwardDraft,
 	createReplyDraft,
 	createTrashSenderRule,
@@ -47,56 +54,57 @@ export function MessageActions({
 	message,
 	messageMeta,
 	bodyHtml,
+	category,
+	senderKey,
 }: MessageActionsProps) {
 	const { t } = useLanguage();
 	const router = useRouter();
-	const isMobile = useIsMobile();
-	const { openDraftComposer } = useCompose();
+	const { openDraftComposer, showNotice } = useCompose();
 	const { backHref: listHref } = useMessageListVisibility();
 	const { shortcutsEnabled } = useShortcuts();
+	const autoAdvance = useAutoAdvance(messageId);
+	const notes = useConversationNotes();
+	const pathname = usePathname();
+	const { selectedMailbox, mailboxes } = useSelectedMailbox();
+	const { counts } = useMessageCounts(selectedMailbox?.id);
 	const [pendingAction, setPendingAction] = useState<
-		BulkMessageAction | "unsubscribe" | ReplyMode | "forward" | "block" | null
+		BulkMessageAction | "unsubscribe" | ReplyMode | "forward" | "block" | "category" | null
 	>(null);
 	const [error, setError] = useState<string | null>(null);
-	const [moreOpen, setMoreOpen] = useState(false);
-	const moreRef = useRef<HTMLDivElement>(null);
-	useDismissible(moreOpen, () => setMoreOpen(false), moreRef);
 	const [sourceOpen, setSourceOpen] = useState(false);
 	const [snoozeOpen, setSnoozeOpen] = useState(false);
 
-	const runAction = useCallback(async (action: BulkMessageAction) => {
-		setMoreOpen(false);
+	const runAction = useCallback(async (action: BulkMessageAction, options: { undo?: boolean } = {}) => {
 		setPendingAction(action);
 		setError(null);
 		try {
-			await runSingleMessageAction(messageId, action);
+			await runSingleMessageAction(messageId, action, options);
 			const redirect = getMessageActionRedirect(action, listHref);
-			if (redirect) router.push(redirect);
+			if (redirect) router.push(autoAdvance() ?? redirect);
 			router.refresh();
 		} catch {
 			setError(t("actions.error.update"));
 		} finally {
 			setPendingAction(null);
 		}
-	}, [messageId, listHref, router, t]);
+	}, [messageId, listHref, router, t, autoAdvance]);
 
 	// In Trash and Spam the delete button removes the message for good instead of
 	// being a no-op, after the user confirms.
 	const canDeleteForever = supportsPermanentDelete(status);
 	const deleteForever = useCallback(async () => {
-		if (!window.confirm(getPermanentDeleteConfirmText(1, t))) return;
-		setMoreOpen(false);
+		if (!await confirmDestructive(getPermanentDeleteConfirmText(1, t))) return;
 		setPendingAction("delete");
 		setError(null);
 		try {
 			await runSingleMessageAction(messageId, "delete");
-			router.push(getMessageBackHref(direction, status));
+			router.push(autoAdvance() ?? getMessageBackHref(direction, status));
 			router.refresh();
 		} catch (deleteError) {
 			setError(deleteError instanceof PartialDeleteError ? t("actions.error.deleteSkipped") : t("actions.error.delete"));
 			setPendingAction(null);
 		}
-	}, [messageId, direction, status, router, t]);
+	}, [messageId, direction, status, router, t, autoAdvance]);
 	const onTrashClick = () => (canDeleteForever ? void deleteForever() : void runAction("trash"));
 	const trashLabel = canDeleteForever ? t("common.deleteForever") : t("actions.moveToTrash");
 
@@ -112,6 +120,7 @@ export function MessageActions({
 	}, [message, direction, senderAddress]);
 	const canReplyAll = hasAdditionalRecipients(replyable, ownAddresses);
 
+	const sentAt = messageMeta?.createdAt;
 	const handleReply = useCallback(async (mode: ReplyMode) => {
 		setPendingAction(mode);
 		setError(null);
@@ -123,7 +132,7 @@ export function MessageActions({
 				subject,
 				bodyText,
 				bodyHtml,
-				sentAt: messageMeta?.createdAt,
+				sentAt,
 				recipients: getReplyRecipients(replyable, ownAddresses, mode),
 				threading: getReplyThreading(replyable),
 			});
@@ -133,7 +142,7 @@ export function MessageActions({
 		} finally {
 			setPendingAction(null);
 		}
-	}, [mailboxId, senderAddress, ownAddress, subject, bodyText, bodyHtml, messageMeta?.createdAt, replyable, ownAddresses, openDraftComposer, t]);
+	}, [mailboxId, senderAddress, ownAddress, subject, bodyText, bodyHtml, sentAt, replyable, ownAddresses, openDraftComposer, t]);
 
 	const shortcuts = useMemo(
 		() => [
@@ -188,14 +197,28 @@ export function MessageActions({
 	useHotkeys(shortcuts, { enabled: shortcutsEnabled });
 
 	async function onUnsubscribe() {
-		setMoreOpen(false);
 		setError(null);
 		if (unsubscribeUrl) {
-			openUnsubscribeUrl(unsubscribeUrl);
+			setPendingAction("unsubscribe");
+			try {
+				const result = await requestUnsubscribe(messageId);
+				if (result.method === "link") {
+					openUnsubscribeUrl(result.url);
+					showNotice(t("actions.unsubscribeLinkOpened"));
+				} else if (result.method === "mailto") {
+					showNotice(t("actions.unsubscribeEmailSent"));
+				} else {
+					showNotice(t("actions.unsubscribed"));
+				}
+			} catch {
+				openUnsubscribeUrl(unsubscribeUrl);
+			} finally {
+				setPendingAction(null);
+			}
 			return;
 		}
 
-		if (!confirmTrashWithoutUnsubscribe()) return;
+		if (!await confirmTrashWithoutUnsubscribe()) return;
 		setPendingAction("unsubscribe");
 		if (!mailboxId) {
 			setError(t("actions.error.trashRule"));
@@ -205,7 +228,7 @@ export function MessageActions({
 
 		try {
 			await createTrashSenderRule({ mailboxId, senderAddress });
-			await runAction("trash");
+			await runAction("trash", { undo: false });
 		} catch {
 			setError(t("actions.error.trashRule"));
 			setPendingAction(null);
@@ -232,7 +255,6 @@ export function MessageActions({
 		}
 	}
 	async function onBlockContact() {
-		setMoreOpen(false);
 		setError(null);
 		if (!mailboxId) {
 			setError(t("message.error.block"));
@@ -242,11 +264,74 @@ export function MessageActions({
 		setPendingAction("block");
 		try {
 			await blockMessageContact({ mailboxId, senderAddress });
-			await runSingleMessageAction(messageId, "trash");
-			router.push(listHref);
+			await runSingleMessageAction(messageId, "trash", { undo: false });
+			router.push(autoAdvance() ?? listHref);
 			router.refresh();
 		} catch (blockError) {
 			setError(blockError instanceof Error ? blockError.message : t("message.error.block"));
+		} finally {
+			setPendingAction(null);
+		}
+	}
+
+	async function onBlockDomain() {
+		setError(null);
+		const domain = getSenderDomain(senderAddress);
+		if (!mailboxId || !domain) {
+			setError(t("message.error.block"));
+			return;
+		}
+		if (!await confirmDestructive(t("message.blockDomainConfirm", { domain }))) return;
+
+		setPendingAction("block");
+		try {
+			await blockMessageContact({ mailboxId, senderAddress, scope: "domain" });
+			await runSingleMessageAction(messageId, "trash", { undo: false });
+			router.push(autoAdvance() ?? listHref);
+			router.refresh();
+		} catch (blockError) {
+			setError(t(getBlockErrorKey(blockError)));
+		} finally {
+			setPendingAction(null);
+		}
+	}
+
+	async function onUnsubscribeDeleteAll() {
+		setError(null);
+		setPendingAction("unsubscribe");
+		try {
+			const preview = await requestUnsubscribe(messageId, { action: "unsubscribe_and_trash", previewOnly: true });
+			const count = "preview" in preview ? preview.preview.count : 0;
+			if (!await confirmDestructive(t("actions.unsubscribeDeleteConfirm", { count }))) return;
+			const result = await requestUnsubscribe(messageId, { action: "unsubscribe_and_trash" });
+			if (result.method === "link") openUnsubscribeUrl(result.url);
+			showNotice(t("actions.unsubscribeTrashDone", { count: result.trashedCount ?? 0 }));
+			router.refresh();
+		} catch {
+			setError(t("actions.unsubscribeFailed"));
+		} finally {
+			setPendingAction(null);
+		}
+	}
+
+	// "Move to Promotions / Inbox" exists only where Promotions is on and the user has full access; off mailboxes see no change.
+	const promotionMode = mailboxId ? counts.promotionModes?.[mailboxId] : undefined;
+	const readerFolder = readerFolderOf(pathname);
+	const canMoveToCategory = !!mailboxId && readerFolder !== "other" && canMoveCategory({
+		mode: promotionMode,
+		permission: mailboxes.find((mailbox) => mailbox.id === mailboxId)?.permission,
+		direction,
+		status,
+	});
+	const categoryTarget = moveTargetFor(category);
+	async function onMoveCategory() {
+		setPendingAction("category");
+		setError(null);
+		try {
+			const summary = await moveMessagesToCategory({ messageIds: [messageId], target: categoryTarget, mailboxId, senderAddress: senderKey });
+			if (summary.moved === 0) return;
+			if (moveLeavesFolder(readerFolder, categoryTarget, promotionMode)) router.push(autoAdvance() ?? listHref);
+			router.refresh();
 		} finally {
 			setPendingAction(null);
 		}
@@ -256,239 +341,160 @@ export function MessageActions({
 	const markAction: BulkMessageAction = read ? "unread" : "read";
 	const moveActions = getMoveMessageActions(status, direction);
 
+	// The row keeps a priority order and lets the width decide where the menu
+	// starts: whatever does not fit is rendered in the overflow menu instead.
+	const inlineActions: ToolbarAction[] = [];
+	const archiveAction = status === "archived"
+		? direction === "inbound"
+			? { action: "inbox" as const, label: t("common.unarchive"), Icon: ArchiveRestore }
+			: null
+		: { action: "archive" as const, label: t("common.archive"), Icon: Archive };
+	if (archiveAction) {
+		inlineActions.push({
+			id: archiveAction.action === "inbox" ? "unarchive" : "archive",
+			label: archiveAction.label,
+			hint: archiveAction.action === "archive" ? t("actions.archiveHint") : undefined,
+			icon: <archiveAction.Icon size={iconSize} />,
+			onSelect: () => void runAction(archiveAction.action),
+			group: "primary",
+		});
+	}
+	if (direction === "inbound") {
+		inlineActions.push(status === "spam"
+			? {
+				id: "notSpam",
+				label: t("common.notSpam"),
+				icon: <ShieldCheck size={iconSize} />,
+				onSelect: () => void runAction("inbox"),
+				group: "primary",
+			}
+			: {
+				id: "spam",
+				label: t("common.reportSpam"),
+				hint: t("actions.reportSpamHint"),
+				icon: <ShieldAlert size={iconSize} />,
+				onSelect: () => void runAction("spam"),
+				group: "primary",
+			});
+	}
+	inlineActions.push({
+		id: canDeleteForever ? "deleteForever" : "trash",
+		label: trashLabel,
+		hint: canDeleteForever ? undefined : t("actions.moveToTrashHint"),
+		icon: <Trash2 size={iconSize} />,
+		onSelect: onTrashClick,
+		group: "primary",
+		destructive: canDeleteForever,
+	});
+	if (notes) {
+		const noteCount = notes.notes.length;
+		inlineActions.push({
+			id: "notes",
+			label: noteCount > 0 ? t("note.count", { count: noteCount }) : t("note.add"),
+			icon: <Note size={iconSize} />,
+			count: noteCount,
+			onSelect: () => (notes.open ? notes.setOpen(false) : notes.startNote()),
+			group: "secondary",
+		});
+	}
+	inlineActions.push({
+		id: "reply",
+		label: t("message.reply"),
+		hint: t("actions.replyHint"),
+		icon: <Reply size={iconSize} />,
+		onSelect: () => void handleReply("reply"),
+		group: "secondary",
+	});
+	if (canReplyAll) {
+		inlineActions.push({
+			id: "replyAll",
+			label: t("message.replyAll"),
+			icon: <ReplyAll size={iconSize} />,
+			onSelect: () => void handleReply("replyAll"),
+			group: "secondary",
+		});
+	}
+	if (message && messageMeta) {
+		inlineActions.push({
+			id: "forward",
+			label: t("message.forward"),
+			icon: <Forward size={iconSize} />,
+			onSelect: () => void handleForward(),
+			group: "secondary",
+		});
+	}
+
 	return (
-		<div className="flex flex-wrap items-center gap-3 text-neutral-600 flex-1 min-w-0">
-			{error && <span role="alert" className="text-xs text-red-600">{error}</span>}
-
-			{isMobile && (
-				<>
-					<Button
-						variant="ghost"
-						size="roundedSM"
-						aria-label={trashLabel}
-						disabled={disabled}
-						onClick={onTrashClick}
-					>
-						<Trash2 size={iconSize} />
-					</Button>
-					<Button
-						variant="ghost"
-						size="roundedSM"
-						aria-label={t("common.reportSpam")}
-						disabled={disabled || status === "spam" || direction !== "inbound"}
-						onClick={() => runAction("spam")}
-					>
-						<ShieldAlert size={iconSize} />
-					</Button>
-				</>
-			)}
-			{!isMobile && (
-				<>
-			<Tooltip label={shortcutsEnabled ? t("actions.archiveHint") : t("common.archive")}>
-				<Button
-					variant="ghost"
-					size="roundedSM"
-					aria-label={shortcutsEnabled ? t("actions.archiveHint") : t("common.archive")}
-					disabled={disabled || status === "archived"}
-					onClick={() => runAction("archive")}
-				>
-					<Archive size={iconSize} />
-				</Button>
-			</Tooltip>
-			<Tooltip label={shortcutsEnabled ? t("actions.reportSpamHint") : t("common.reportSpam")}>
-				<Button
-					variant="ghost"
-					size="roundedSM"
-					aria-label={shortcutsEnabled ? t("actions.reportSpamHint") : t("common.reportSpam")}
-					disabled={disabled || status === "spam" || direction !== "inbound"}
-					onClick={() => runAction("spam")}
-				>
-					<ShieldAlert size={iconSize} />
-				</Button>
-			</Tooltip>
-			<Tooltip label={canDeleteForever ? t("common.deleteForever") : shortcutsEnabled ? t("actions.deleteHint") : t("common.delete")}>
-				<Button
-					variant="ghost"
-					size="roundedSM"
-					aria-label={canDeleteForever ? trashLabel : shortcutsEnabled ? t("actions.moveToTrashHint") : t("actions.moveToTrash")}
-					disabled={disabled}
-					onClick={onTrashClick}
-					className={canDeleteForever ? "text-red-600 hover:text-red-700" : undefined}
-				>
-					<Trash2 size={iconSize} />
-				</Button>
-			</Tooltip>
-			<span className="h-5 mx-2 bg-gray-200 w-px inline-block" />
-
-
-			<Tooltip label={shortcutsEnabled ? t("actions.replyHint") : t("message.reply")}>
-				<Button
-					type="button"
-					variant="ghost"
-					size="roundedSM"
-					aria-label={shortcutsEnabled ? t("actions.replyHint") : t("message.reply")}
-					disabled={disabled}
-					onClick={() => handleReply("reply")}
-				>
-					<Reply size={iconSize} />
-				</Button>
-			</Tooltip>
-			{canReplyAll && (
-				<Tooltip label={t("message.replyAll")}>
-					<Button
-						type="button"
-						variant="ghost"
-						size="roundedSM"
-						aria-label={t("message.replyAll")}
-						disabled={disabled}
-						onClick={() => handleReply("replyAll")}
-					>
-						<ReplyAll size={iconSize} />
-					</Button>
-				</Tooltip>
-			)}
-			{message && messageMeta && (
-				<Tooltip label={t("message.forward")}>
-					<Button
-						type="button"
-						variant="ghost"
-						size="roundedSM"
-						aria-label={t("message.forward")}
-						disabled={disabled}
-						onClick={() => void handleForward()}
-					>
-						<Forward size={iconSize} />
-					</Button>
-				</Tooltip>
-			)}
-
-			<Tooltip label={read ? t("common.markUnread") : t("common.markRead")}>
-				<Button
-					variant="ghost"
-					size="roundedSM"
-					aria-label={read ? t("common.markUnread") : t("common.markRead")}
-					disabled={disabled}
-					onClick={() => runAction(markAction)}
-				>
-					{read ? <Mail size={iconSize} /> : <MailOpen size={iconSize} />}
-				</Button>
-			</Tooltip>
-				</>
-			)}
-			<div ref={moreRef} className="relative">
-				<Tooltip label={t("common.moreActions")}>
-					<Button
-						type="button"
-						variant="ghost"
-						size="roundedSM"
-						aria-label={t("common.moreActions")}
-						aria-expanded={moreOpen}
-						disabled={disabled}
-						onClick={() => setMoreOpen((open) => !open)}
-					>
-						<MoreVertical size={iconSize} />
-					</Button>
-				</Tooltip>
-
-
-				{moreOpen && (
-					<div className="absolute right-0 top-8 z-20 w-54 rounded-xl border border-neutral-200 bg-white p-2 shadow-lg">
-						{isMobile && (
-							<>
-								<button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100 disabled:text-neutral-400" disabled={status === "archived"} onClick={() => void runAction("archive")}>
-									<Archive className="h-4 w-4" />
-									{t("common.archive")}
-								</button>
-								<button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100 disabled:text-neutral-400" onClick={() => { setMoreOpen(false); void handleReply("reply"); }}>
-									<Reply className="h-4 w-4" />
-									{t("message.reply")}
-								</button>
-								{canReplyAll && (
-									<button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100 disabled:text-neutral-400" onClick={() => { setMoreOpen(false); void handleReply("replyAll"); }}>
-										<ReplyAll className="h-4 w-4" />
-										{t("message.replyAll")}
-									</button>
-								)}
-								{message && messageMeta && (
-									<button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100 disabled:text-neutral-400" onClick={() => { setMoreOpen(false); void handleForward(); }}>
-										<Forward className="h-4 w-4" />
-										{t("message.forward")}
-									</button>
-								)}
-								<button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100 disabled:text-neutral-400" onClick={() => void runAction(markAction)}>
-									{read ? <Mail className="h-4 w-4" /> : <MailOpen className="h-4 w-4" />}
-									{read ? t("common.markUnread") : t("common.markRead")}
-								</button>
-								<hr className="my-1 border-neutral-100" />
-							</>
-						)}
-						{direction === "inbound" && status === "received" && (
-							<button
-								type="button"
-								className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100"
-								onClick={() => { setMoreOpen(false); setSnoozeOpen(true); }}
-							>
-								<Clock className="h-4 w-4" />
-								{t("common.snooze")}
-							</button>
-						)}
-						{direction === "inbound" && (
-							<>
-								<button
-									type="button"
-									className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100 disabled:cursor-not-allowed disabled:text-neutral-400"
-									disabled={!unsubscribeUrl && status === "trash"}
-									onClick={() => void onUnsubscribe()}
-								>
-									<BellOff className="h-4 w-4 shrink-0" />
-									{t("actions.unsubscribe")}
-								</button>
-								<button
-									type="button"
-									className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100"
-									onClick={() => void onBlockContact()}
-								>
-									<Ban className="h-4 w-4" />
-									{t("message.blockContact")}
-								</button>
-								<hr className="my-1 border-neutral-100" />
-							</>
-						)}
-						<button
-							type="button"
-							className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100"
-							onClick={() => { setMoreOpen(false); setSourceOpen(true); }}
-						>
-							<FileCode2 className="h-4 w-4" />
-							{t("message.showOriginal")}
-						</button>
-						<hr className="my-1 border-neutral-100" />
-						<p className="mt-1 px-3 pb-1 pt-2 text-sm font-medium text-neutral-500">
-							{t("common.moveTo")}
-						</p>
-						{moveActions.map((item) => (
-							<button
-								key={item.action}
-								type="button"
-								className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-neutral-700 hover:bg-neutral-100"
-								onClick={() => void runAction(item.action)}
-							>
-								{createElement(item.icon, { size: 16 })}
-								{t(item.labelKey)}
-							</button>
-						))}
-					</div>
+		<Toolbar aria-label={t("toolbar.messageActions")} className="ml-4 flex-1">
+			{error && <span role="alert" className="text-xs text-danger">{error}</span>}
+			<ToolbarOverflow
+				// Hints name keyboard shortcuts, so they show only while shortcuts are on.
+				actions={inlineActions.map((action) => ({ ...action, hint: shortcutsEnabled ? action.hint : undefined }))}
+				moreLabel={t("common.moreActions")}
+				disabled={disabled}
+			>
+				{direction === "inbound" && status === "received" && (
+					<DropdownMenuItem icon={<Clock size={iconSize} />} onSelect={() => setSnoozeOpen(true)}>
+						{t("common.snooze")}
+					</DropdownMenuItem>
 				)}
-
-			</div>
+				{canMoveToCategory && (
+					<DropdownMenuItem
+						icon={categoryTarget === "inbox" ? <Inbox size={iconSize} /> : <Tag size={iconSize} />}
+						onSelect={() => void onMoveCategory()}
+					>
+						{categoryTarget === "inbox" ? t("promotions.move.toInbox") : t("promotions.move.toPromotions")}
+					</DropdownMenuItem>
+				)}
+				{direction === "inbound" && (
+					<>
+						<DropdownMenuItem
+							icon={<BellOff size={iconSize} />}
+							disabled={!unsubscribeUrl && status === "trash"}
+							onSelect={() => void onUnsubscribe()}
+						>
+							{t("actions.unsubscribe")}
+						</DropdownMenuItem>
+						{unsubscribeUrl && (
+							<DropdownMenuItem
+								icon={<Ban size={iconSize} />}
+								disabled={status === "trash" || status === "spam"}
+								onSelect={() => void onUnsubscribeDeleteAll()}
+							>
+								{t("actions.unsubscribeDeleteAll")}
+							</DropdownMenuItem>
+						)}
+						<DropdownMenuItem icon={<Ban size={iconSize} />} onSelect={() => void onBlockContact()}>
+							{t("message.blockContact")}
+						</DropdownMenuItem>
+						{canBlockSenderDomain(senderAddress) && (
+							<DropdownMenuItem icon={<Ban size={iconSize} />} onSelect={() => void onBlockDomain()}>
+								{t("message.blockDomain")}
+							</DropdownMenuItem>
+						)}
+						<DropdownMenuSeparator />
+					</>
+				)}
+				<DropdownMenuItem icon={<FileCode2 size={iconSize} />} onSelect={() => setSourceOpen(true)}>
+					{t("message.showOriginal")}
+				</DropdownMenuItem>
+				<DropdownMenuSeparator />
+				<DropdownMenuLabel>{t("common.moveTo")}</DropdownMenuLabel>
+				{moveActions.map((item) => (
+					<DropdownMenuItem
+						key={item.action}
+						icon={createElement(item.icon, { size: iconSize })}
+						onSelect={() => void runAction(item.action)}
+					>
+						{t(item.labelKey)}
+					</DropdownMenuItem>
+				))}
+			</ToolbarOverflow>
 
 			<MessageSourceDialog messageId={messageId} open={sourceOpen} onOpenChange={setSourceOpen} />
 			<MessageSnoozeDialog messageId={messageId} open={snoozeOpen} onOpenChange={setSnoozeOpen} />
-
-			<span className="flex-1" />
-		</div>
+		</Toolbar>
 	);
 }
-
 
 const iconSize = 16;

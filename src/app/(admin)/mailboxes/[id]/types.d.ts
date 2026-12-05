@@ -14,6 +14,8 @@ export type MailboxDetail = {
 	hostname: string;
 	isPrimary?: boolean;
 	canCreateAccount?: boolean;
+	/** The primary admin's primary mailbox: it cannot be deleted. */
+	isProtected?: boolean;
 };
 
 export type MailboxDetailResponse = {
@@ -35,6 +37,9 @@ export type MailboxAlias = {
 	id: string;
 	domainId: string;
 	localPart: string;
+	label: string | null;
+	enabled: boolean;
+	masked: boolean;
 	hostname: string;
 	createdAt: string;
 };

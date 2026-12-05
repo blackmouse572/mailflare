@@ -1,5 +1,8 @@
 "use client";
 
+import { Skeleton } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
+import { useSettingsHeaderClass } from "@/components/settings/settings-heading";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ban, Forward, Inbox, Info, Pencil, Plus, Trash2 } from "@/components/icons";
@@ -19,10 +22,13 @@ import { Label } from "@/components/ui/label";
 import { RoutingRuleSelect } from "./routing-rule-select";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip } from "@/components/ui/tooltip";
-import { CardGridSkeleton } from "@/components/page-skeletons";
 import { useSelectedMailbox } from "@/components/mailbox-provider";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { canManageDomains } from "@/lib/auth/admin";
+import { ClientRequestError } from "@/lib/http/client-error";
+import { useSecurityStatus } from "../security-status-store";
+import { StepUpDialog } from "../step-up-dialog";
+import { MAIL_TYPE_UNSAFE_ACTION } from "@/lib/email/mail-type-rule";
 import type { DomainRoutingProps, DomainRule, DomainRuleInput } from "./types";
 import {
 	ACTION_LABELS,
@@ -45,6 +51,7 @@ const ACTION_ICONS = {
 } as const;
 
 export function DomainRouting({ domain }: DomainRoutingProps = {}) {
+	const headerClass = useSettingsHeaderClass();
 	const { t } = useLanguage();
 	const qc = useQueryClient();
 	const { selectedMailbox, isLoading: isMailboxLoading } = useSelectedMailbox();
@@ -53,9 +60,12 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 	const [editing, setEditing] = useState<DomainRule | null>(null);
 	const [form, setForm] = useState<DomainRuleInput>(emptyRuleInput(""));
 	const [error, setError] = useState<string | null>(null);
+	const [confirmingForward, setConfirmingForward] = useState(false);
+	const { status: securityStatus } = useSecurityStatus();
 
 	const domainId = domain?.id ?? selectedMailbox?.domainId ?? "";
 	const mailboxId = selectedMailbox?.id ?? "";
+	const isMailType = form.matchField === "mail_type";
 	const canManage = !!currentUser && canManageDomains(currentUser);
 	const rulesQueryKey = ["domain-rules", domainId] as const;
 
@@ -69,30 +79,47 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 	const mailboxes = rules.data?.mailboxes ?? [];
 
 	const save = useMutation({
-		mutationFn: () => {
-			const payload: DomainRuleInput = { ...form, domainId };
+		mutationFn: (stepUpToken?: string) => {
+			const payload: DomainRuleInput = { ...form, domainId, keepCopy: form.keepCopy || isMailType, ...(stepUpToken ? { stepUpToken } : {}) };
 			return editing
 				? updateDomainRule(editing.id, payload)
 				: createDomainRule(payload);
 		},
 		onSuccess: () => {
+			setConfirmingForward(false);
 			setDialogOpen(false);
 			setEditing(null);
 			setError(null);
 			qc.invalidateQueries({ queryKey: rulesQueryKey });
 		},
-		onError: (e: Error) => setError(e.message),
+		// A forward to an outside address asks the user to confirm it is them, then retries.
+		onError: (e: Error) => {
+			if (e instanceof ClientRequestError && e.code === "verification_failed") {
+				setError(null);
+				setConfirmingForward(true);
+			} else setError(e.message);
+		},
 	});
 
 	const remove = useMutation({
 		mutationFn: (id: string) => deleteDomainRule(id),
+		onMutate: () => toggle.reset(),
 		onSuccess: () => qc.invalidateQueries({ queryKey: rulesQueryKey }),
 	});
 
+	// Switching an outside forward back on needs the same proof as creating it.
+	const [togglingRule, setTogglingRule] = useState<DomainRule | null>(null);
 	const toggle = useMutation({
-		mutationFn: (rule: DomainRule) =>
-			updateDomainRule(rule.id, { ...ruleToInput(rule), enabled: !rule.enabled }),
-		onSuccess: () => qc.invalidateQueries({ queryKey: rulesQueryKey }),
+		mutationFn: ({ rule, stepUpToken }: { rule: DomainRule; stepUpToken?: string }) =>
+			updateDomainRule(rule.id, { ...ruleToInput(rule), enabled: !rule.enabled, ...(stepUpToken ? { stepUpToken } : {}) }),
+		onMutate: () => remove.reset(),
+		onSuccess: () => {
+			setTogglingRule(null);
+			qc.invalidateQueries({ queryKey: rulesQueryKey });
+		},
+		onError: (e: Error, { rule }) => {
+			if (e instanceof ClientRequestError && e.code === "verification_failed") setTogglingRule(rule);
+		},
 	});
 
 	function openCreate() {
@@ -112,10 +139,11 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 	const blockRules = (rules.data?.rules ?? []).filter((r) => r.action === "reject");
 	const fallbackRules = (rules.data?.rules ?? []).filter((r) => r.action !== "reject");
 	if (!canManage) return null;
+	const loading = (!domain && isMailboxLoading) || rules.isLoading;
 
 	return (
 		<div className="space-y-6">
-			<div className="flex flex-wrap items-end justify-between gap-4">
+			<div className={cn("flex flex-wrap items-end justify-between gap-4", headerClass)}>
 				<div>
 					<div className="flex items-center gap-2">
 						<h2 className="text-2xl font-semibold">{t("routing.title")}</h2>
@@ -134,9 +162,7 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 				</div>
 			</div>
 
-			{(!domain && isMailboxLoading) || rules.isLoading ? (
-				<CardGridSkeleton />
-			) : !domain && !mailboxId ? (
+			{!loading && !domain && !mailboxId ? (
 				<Card>
 					<CardContent className="pt-6 text-sm text-neutral-500">
 						{t("routing.selectInboxFirst")}
@@ -144,27 +170,32 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 				</Card>
 			) : (
 				<div className="space-y-1 overflow-hidden rounded-3xl">
+					{(remove.error ?? toggle.error) && (
+						<p role="alert" className="bg-white px-6 py-3 text-sm text-red-600">{(remove.error ?? toggle.error)?.message}</p>
+					)}
 					<RuleSection
 						className="rounded-b-lg rounded-t-3xl"
 						title={t("routing.blockRules")}
 						description={t("routing.blockRulesDescription")}
+						loading={loading}
 						rules={blockRules}
 						hostname={hostname}
 						mailboxes={mailboxes}
 						onEdit={openEdit}
 						onDelete={(id) => remove.mutate(id)}
-						onToggle={(rule) => toggle.mutate(rule)}
+						onToggle={(rule) => toggle.mutate({ rule })}
 					/>
 					<RuleSection
 						className="rounded-b-3xl rounded-t-lg"
 						title={t("routing.catchAll")}
 						description={t("routing.catchAllDescription")}
+						loading={loading}
 						rules={fallbackRules}
 						hostname={hostname}
 						mailboxes={mailboxes}
 						onEdit={openEdit}
 						onDelete={(id) => remove.mutate(id)}
-						onToggle={(rule) => toggle.mutate(rule)}
+						onToggle={(rule) => toggle.mutate({ rule })}
 					/>
 				</div>
 			)}
@@ -181,7 +212,7 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 						className="space-y-4"
 						onSubmit={(e) => {
 							e.preventDefault();
-							save.mutate();
+							save.mutate(undefined);
 						}}
 					>
 						<div className="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
@@ -200,11 +231,13 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 							<RoutingRuleSelect
 								id="rule-action"
 								value={form.action}
-								onChange={(e) =>
-									setForm({ ...form, action: e.target.value as DomainRuleInput["action"] })
-								}
+								onChange={(e) => {
+									const action = e.target.value as DomainRuleInput["action"];
+									// Forwarding newsletters must keep a copy, or a misjudged message is lost.
+									setForm({ ...form, action, keepCopy: action === "forward" && isMailType ? true : form.keepCopy });
+								}}
 							>
-								{Object.entries(ACTION_LABELS).map(([value, label]) => (
+								{Object.entries(ACTION_LABELS).filter(([value]) => !(isMailType && value === "reject")).map(([value, label]) => (
 									<option key={value} value={value}>
 										{t(label)}
 									</option>
@@ -219,9 +252,13 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 								<RoutingRuleSelect
 									id="rule-field"
 									value={form.matchField}
-									onChange={(e) =>
-										setForm({ ...form, matchField: e.target.value as DomainRuleInput["matchField"] })
-									}
+									onChange={(e) => {
+										const matchField = e.target.value as DomainRuleInput["matchField"];
+										// "Newsletter or promotional mail" is a yes/no condition: no text to enter.
+										// Reject would lose mail, so it is not offered for this condition.
+										if (matchField === "mail_type") setForm({ ...form, matchField, matchOperator: "contains", matchValue: "bulk", action: form.action === "reject" ? "store" : form.action, keepCopy: form.action === "forward" ? true : form.keepCopy });
+										else setForm({ ...form, matchField, matchValue: form.matchField === "mail_type" ? "" : form.matchValue });
+									}}
 								>
 									{Object.entries(MATCH_FIELD_LABELS).map(([value, label]) => (
 										<option key={value} value={value}>
@@ -230,6 +267,9 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 									))}
 								</RoutingRuleSelect>
 							</div>
+							{form.matchField === "mail_type" ? (
+								<p className="text-xs leading-5 text-neutral-500">{t("rules.mailTypeHint")}</p>
+							) : (
 							<div className="grid min-w-0 gap-2">
 								<Label htmlFor="rule-operator">{t("routing.condition")}</Label>
 								<RoutingRuleSelect
@@ -249,9 +289,11 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 									))}
 								</RoutingRuleSelect>
 							</div>
+							)}
 						</div>
 
 						<div className="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
+							{form.matchField !== "mail_type" && (
 							<div className="grid min-w-0 gap-2">
 								<div className="flex items-center gap-2">
 									<Label htmlFor="rule-value">{t("routing.matchValue")}</Label>
@@ -267,6 +309,7 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 									onChange={(e) => setForm({ ...form, matchValue: e.target.value })}
 								/>
 							</div>
+							)}
 							<div className="grid min-w-0 gap-2">
 								<div className="flex items-center gap-2">
 									<Label htmlFor="rule-priority">{t("routing.priority")}</Label>
@@ -331,7 +374,8 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 									</div>
 								</div>
 								<Switch
-									checked={form.keepCopy}
+									checked={form.keepCopy || isMailType}
+									disabled={isMailType}
 									onCheckedChange={(keepCopy) => setForm({ ...form, keepCopy })}
 									aria-label={t("routing.keepCopy")}
 								/>
@@ -350,7 +394,7 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 							</div>
 						)}
 
-						{error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+						{error && <p role="alert" className="text-sm text-red-600">{error === MAIL_TYPE_UNSAFE_ACTION ? t("rules.mailTypeUnsafeAction") : error}</p>}
 
 						<div className="flex justify-end gap-2 border-t border-neutral-200 pt-4">
 							<Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
@@ -363,6 +407,26 @@ export function DomainRouting({ domain }: DomainRoutingProps = {}) {
 					</form>
 				</DialogContent>
 			</Dialog>
+			<StepUpDialog
+				open={confirmingForward}
+				hasPassword={securityStatus?.passwordSet ?? true}
+				hasPasskey={(securityStatus?.passkeys.length ?? 0) > 0}
+				requireSecondFactor={securityStatus?.requireSecondFactor ?? false}
+				totpEnabled={securityStatus?.totpEnabled ?? false}
+				action="routing.forward"
+				onOpenChange={setConfirmingForward}
+				onAuthorized={(token) => save.mutate(token)}
+			/>
+			<StepUpDialog
+				open={!!togglingRule}
+				hasPassword={securityStatus?.passwordSet ?? true}
+				hasPasskey={(securityStatus?.passkeys.length ?? 0) > 0}
+				requireSecondFactor={securityStatus?.requireSecondFactor ?? false}
+				totpEnabled={securityStatus?.totpEnabled ?? false}
+				action="routing.forward"
+				onOpenChange={(open) => { if (!open) setTogglingRule(null); }}
+				onAuthorized={(token) => { if (togglingRule) toggle.mutate({ rule: togglingRule, stepUpToken: token }); }}
+			/>
 		</div>
 	);
 }
@@ -371,6 +435,7 @@ function RuleSection({
 	className,
 	title,
 	description,
+	loading,
 	rules,
 	hostname,
 	mailboxes,
@@ -381,6 +446,7 @@ function RuleSection({
 	className: string;
 	title: string;
 	description: string;
+	loading: boolean;
 	rules: DomainRule[];
 	hostname: string;
 	mailboxes: { id: string; localPart: string; displayName: string | null; disabled: boolean }[];
@@ -400,7 +466,9 @@ function RuleSection({
 				</div>
 			</CardHeader>
 			<CardContent className="space-y-2 pb-5">
-				{rules.length === 0 ? (
+				{loading ? (
+					<Skeleton className="h-12 w-full rounded-xl" />
+				) : rules.length === 0 ? (
 					<p className="text-sm text-neutral-500">{t("routing.noRules")}</p>
 				) : (
 					rules.map((rule) => {

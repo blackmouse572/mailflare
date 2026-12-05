@@ -5,7 +5,8 @@ import type { BulkMessageAction } from "@/app/api/messages/bulk/types";
 import { useLanguage } from "@/components/language-provider";
 import { BulkMessageToolbar } from "./bulk-message-toolbar";
 import type { BulkMessageActionBarProps } from "./types";
-import { PartialDeleteError } from "@/lib/messages/permanent-delete-utils";
+import { confirmDestructive } from "@/components/ui/confirm-dialog";
+import { PartialDeleteError, getPermanentDeleteConfirmText } from "@/lib/messages/permanent-delete-utils";
 import { runBulkMessageAction } from "./utils";
 
 /**
@@ -24,12 +25,15 @@ export function BulkMessageActionBar({
 
 	async function runAction(action: BulkMessageAction, folderId?: string) {
 		if (selectedMessages.length === 0) return;
+		// A conversation row stands for every message of its thread in this folder.
+		const ids = selectedMessages.flatMap((message) => message.threadMessageIds ?? [message.id]);
+		if (action === "delete" && !await confirmDestructive(getPermanentDeleteConfirmText(ids.length, t))) return;
 
 		setPending(true);
 		setError(null);
 		try {
 			await runBulkMessageAction(
-				selectedMessages.map((message) => message.id),
+				ids,
 				action,
 				true,
 				folderId,

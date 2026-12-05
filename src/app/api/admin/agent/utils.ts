@@ -6,13 +6,14 @@ import { getEnv } from "@/lib/cloudflare";
 import { requireSessionUser } from "@/lib/api/auth";
 import { isPrimaryAdmin } from "@/lib/auth/admin";
 import { getAgentEnabled, getAgentProviderConfig, getAgentProviderPublicConfig, resolveAgentBaseUrl } from "@/lib/agent/provider";
+import { assertPublicAgentEndpoint, isOperatorAgentEndpoint, PRIVATE_AGENT_ENDPOINT_MESSAGE } from "@/lib/agent/endpoint-guard";
 import { AGENT_SETTINGS_ID } from "@/lib/agent/provider-constants";
 import { parseAgentModelIds } from "@/lib/agent/model-ids";
 import { hasValidSessionMutationOrigin } from "@/lib/auth/origin";
 
 const providerSchema = z.object({
 	provider: z.enum(["cloudflare", "compatible"]),
-	preset: z.enum(["openai", "openrouter", "groq", "custom"]),
+	preset: z.enum(["openai", "anthropic", "openrouter", "groq", "custom"]),
 	baseUrl: z.string().max(500),
 	apiKey: z.string().max(2_000).optional(),
 	model: z.string().trim().min(1).max(5_000),
@@ -60,6 +61,10 @@ export async function PUT(request: Request) {
 	if (input.provider === "compatible") {
 		try { baseUrl = resolveAgentBaseUrl(input.preset, input.baseUrl); }
 		catch { return Response.json({ error: "Enter a valid HTTPS provider base URL" }, { status: 400 }); }
+		if (input.preset === "custom" && !isOperatorAgentEndpoint(access.env, baseUrl)) {
+			try { await assertPublicAgentEndpoint(baseUrl); }
+			catch { return Response.json({ error: PRIVATE_AGENT_ENDPOINT_MESSAGE }, { status: 400 }); }
+		}
 		const current = await getAgentProviderConfig(access.env);
 		apiKey = input.apiKey?.trim() || (current.provider === "compatible" && current.preset === input.preset && current.baseUrl === baseUrl ? current.apiKey : "") || null;
 		if (!apiKey) return Response.json({ error: "Enter an API key for this provider" }, { status: 400 });

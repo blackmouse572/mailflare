@@ -1,22 +1,26 @@
-import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, count, countDistinct, desc, eq, inArray, sql } from "drizzle-orm";
 import { emailChangesSince, threadChangesSince } from "./changes";
-import { messages } from "@/db/schema";
+import { folders, messages } from "@/db/schema";
+import { DRAFT_FILTER_PARAMS, draftsVisibleTo, isOthersDraft, logMessageHidden, privateDraftForStatus } from "@/lib/email/draft-access";
 import { newId } from "@/lib/ids";
 import { buildSnippet, parseRawMime } from "@/lib/email/parse";
 import { getAuthorizedSenderAddress } from "@/lib/email/sender";
-import { joinEmailAddressList } from "@/lib/email/address";
+import { formatEmailAddress, joinEmailAddressList } from "@/lib/email/address";
 import { resolveThreadId } from "@/lib/email/threading";
-import { storeMessageAttachments } from "@/lib/email/attachments";
+import { MAX_ATTACHMENT_COUNT, storeMessageAttachments } from "@/lib/email/attachments";
+import { getOutboundAttachmentMaxMb } from "@/lib/email/attachment-policy";
 import { deleteMessageWithObjects } from "@/lib/email/message-cleanup";
 import { LIMITS, KEYWORD_FLAGGED, KEYWORD_SEEN } from "./constants";
 import { JmapError, invalidArguments } from "./errors";
 import { decodeBlobId, decodeMailboxRef, roleToStatus } from "./ids";
 import { buildEmailObject, loadAttachmentsByMessage, resolveHeaderProperty } from "./email-objects";
 import { importFlags, parseReceivedAt, resolveDraftsMailbox } from "./email-import-utils";
-import { filterToSql, mailboxRefCondition, sortToSql } from "./email-query";
+import { filterToSql, mailboxRefCondition, sortToSql, tieBreakToSql } from "./email-query";
 import { getEmailState } from "./state";
+import { cachedForState } from "./state-cache";
+import { loadPromotionModes } from "@/lib/promotions/settings";
 import { listAccessibleMailboxIdSet, listJmapMailboxes } from "./access";
-import { deleteUpload, readUpload, storeRawDraftMime } from "./blobs";
+import { deleteUpload, openUpload, readUpload, storeRawDraftMime } from "./blobs";
 import type { Comparator, EmailAddressObject, Filter, JmapContext, JmapMethodHandler, JmapSetError, MailboxRef } from "./types";
 import type { AttachmentContent } from "@/lib/email/attachment-types";
 
@@ -59,6 +63,7 @@ async function insertDraft(ctx: JmapContext, row: DraftRow): Promise<string> {
 		textBody: row.textBody,
 		htmlBody: row.htmlBody,
 		status: "draft",
+		privateDraft: true,
 		read: row.read ?? true,
 		starred: row.starred ?? false,
 		inReplyTo: row.inReplyTo,
@@ -73,23 +78,44 @@ async function insertDraft(ctx: JmapContext, row: DraftRow): Promise<string> {
 
 async function scope(ctx: JmapContext) {
 	const ids = Array.from(await listAccessibleMailboxIdSet(ctx));
-	return { ids, condition: ids.length ? inArray(messages.mailboxId, ids) : ctx.auth.mailboxIds ? sql`1 = 0` : eq(messages.userId, ctx.auth.userId) };
+	const mailboxScope = ids.length ? inArray(messages.mailboxId, ids) : ctx.auth.mailboxIds ? sql`1 = 0` : eq(messages.userId, ctx.auth.userId);
+	// Other users' drafts in a shared mailbox are private, as over REST.
+	return { ids, condition: and(mailboxScope, draftsVisibleTo(ctx.auth.userId))! };
 }
 
+/** D1 caps bound parameters per query at 100, and the id list is all `loadMessages` binds. */
+const LOAD_MESSAGES_BATCH = 100;
+
+/**
+ * The rows for `ids` that the account may read.
+ *
+ * Rows are fetched by primary key alone and the scope (accessible mailbox, drafts private to their
+ * author) is applied to what comes back. With the scope in the WHERE clause, SQLite without statistics
+ * prefers the `mailbox_id` index and walks the whole mailbox to return a handful of rows, which on D1
+ * is billed per row read.
+ */
 export async function loadMessages(ctx: JmapContext, ids: string[]): Promise<MessageRow[]> {
 	if (ids.length === 0) return [];
-	const { ids: accessible, condition } = await scope(ctx);
-	// D1 caps bound parameters per query at 100, and the scope predicate
-	// already binds the accessible mailbox ids, so the remainder is the id
-	// batch size. Callers key rows by id, so dedupe first: an id split over
-	// two batches would otherwise return its row twice.
-	const batch = Math.max(1, 100 - accessible.length);
+	const accessible = await listAccessibleMailboxIdSet(ctx);
+	// The same rule as `scope()`: a key limited to mailboxes it no longer reaches sees nothing.
+	const inScope = (row: MessageRow) => (accessible.size ? !!row.mailboxId && accessible.has(row.mailboxId) : !ctx.auth.mailboxIds && row.userId === ctx.auth.userId);
+	// Callers key rows by id, so dedupe first: an id split over two batches would otherwise return its row twice.
 	const unique = [...new Set(ids)];
 	const rows: MessageRow[] = [];
-	for (let offset = 0; offset < unique.length; offset += batch) {
-		rows.push(...(await ctx.db.select().from(messages).where(and(condition, inArray(messages.id, unique.slice(offset, offset + batch))))));
+	for (let offset = 0; offset < unique.length; offset += LOAD_MESSAGES_BATCH) {
+		const found = await ctx.db.select().from(messages).where(inArray(messages.id, unique.slice(offset, offset + LOAD_MESSAGES_BATCH)));
+		// Other users' drafts in a shared mailbox are private, as over REST.
+		for (const row of found) if (inScope(row) && !isOthersDraft(row, ctx.auth.userId)) rows.push(row);
 	}
 	return rows;
+}
+
+type Row = typeof messages.$inferSelect;
+
+/** Modes of the mailboxes that hold a promotion among `rows`, for the `$promotion` keyword; no query when there is none. */
+async function promotionModesOf(ctx: JmapContext, rows: Row[]) {
+	const ids = [...new Set(rows.filter((row) => row.category === "promotions" && row.mailboxId).map((row) => row.mailboxId!))];
+	return ids.length ? loadPromotionModes(ctx.db, ids) : undefined;
 }
 
 export const emailGet: JmapMethodHandler = async (ctx, args) => {
@@ -102,10 +128,11 @@ export const emailGet: JmapMethodHandler = async (ctx, args) => {
 
 	const rows = await loadMessages(ctx, ids);
 	const attachments = await loadAttachmentsByMessage(ctx, rows.map((row) => row.id));
+	const promotionModes = await promotionModesOf(ctx, rows);
 	const found = new Set<string>();
 	const list = rows.map((row) => {
 		found.add(row.id);
-		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes });
+		const full = buildEmailObject(row, attachments.get(row.id) ?? [], { fetchBodies, maxBodyValueBytes, promotionModes });
 		if (!properties) return full;
 		const picked: Record<string, unknown> = { id: row.id };
 		for (const key of properties) {
@@ -117,36 +144,69 @@ export const emailGet: JmapMethodHandler = async (ctx, args) => {
 	return { accountId: ctx.accountId, state: await getEmailState(ctx), list, notFound: ids.filter((id) => !found.has(id)) };
 };
 
+/** Whether an Email/query answer depends on `messages` alone, and so only changes when the state does. */
+function cacheableQuery(args: Record<string, unknown>): boolean {
+	return !JSON.stringify(args.filter ?? null).includes('"hasAttachment"');
+}
+
+/** How many ordered ids Email/query loads when it has to resolve an anchor or collapse threads. */
+const MATERIALISED_QUERY_LIMIT = 10_000;
+
 export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 	const { ids: accessibleIds, condition } = await scope(ctx);
-	const filter = filterToSql(args.filter as Filter | null | undefined, new Set(accessibleIds));
+	const filter = filterToSql(args.filter as Filter | null | undefined, new Set(accessibleIds), ctx.auth.userId);
 	const where = filter ? and(condition, filter) : condition;
-	const order = sortToSql(args.sort as Comparator[] | null | undefined);
+	const sort = args.sort as Comparator[] | null | undefined;
+	const order = [...sortToSql(sort), tieBreakToSql(sort)];
 	const collapse = !!args.collapseThreads;
 	const limit = Math.min(Math.max(Number(args.limit ?? LIMITS.maxQueryLimit), 0), LIMITS.maxQueryLimit);
 	let position = Number(args.position ?? 0);
 
-	// Anchors are resolved by materialising the ordered id list up to a bound;
-	// mailboxes here are small enough that this stays cheap.
 	const threadKey = sql<string>`coalesce(${messages.threadId}, ${messages.id})`;
-	const allRows = await ctx.db
-		.select({ id: messages.id, thread: threadKey })
-		.from(messages)
-		.where(where)
-		.orderBy(...order)
-		.limit(10_000);
-	let ordered = allRows.map((row) => row.id);
-	if (collapse) {
-		const seen = new Set<string>();
-		ordered = allRows.filter((row) => (seen.has(row.thread) ? false : (seen.add(row.thread), true))).map((row) => row.id);
+	// The answer follows from the stored messages alone, so it is kept for as long as the state stands still
+	// (state-cache.ts). `hasAttachment` reads another table, whose rows arrive after the message's own change.
+	const cacheKey = cacheableQuery(args) ? JSON.stringify([args.filter ?? null, args.sort ?? null, collapse]) : null;
+	const cached = <T>(part: string, load: () => Promise<T>) => (cacheKey ? cachedForState(ctx, `email-query\n${part}\n${cacheKey}`, load) : load());
+	const countTotal = () =>
+		cached("total", async () => {
+			const [row] = await ctx.db.select({ n: collapse ? countDistinct(threadKey) : count() }).from(messages).where(where);
+			return Number(row?.n ?? 0);
+		});
+
+	let page: string[];
+	let total: number | undefined;
+	if (!args.anchor && !collapse) {
+		// Plain paging is done in SQL, so neither the page nor the total is bounded.
+		if (args.calculateTotal || position < 0) total = await countTotal();
+		if (position < 0) position = Math.max(total! + position, 0);
+		const offset = position;
+		page = await cached(`page:${offset}:${limit}`, async () => {
+			const rows = await ctx.db.select({ id: messages.id }).from(messages).where(where).orderBy(...order).limit(limit).offset(offset);
+			return rows.map((row) => row.id);
+		});
+	} else {
+		// Anchors and collapsed threads are resolved by materialising the ordered
+		// id list up to a bound; positions past it are not reachable this way.
+		const allRows = await ctx.db
+			.select({ id: messages.id, thread: threadKey })
+			.from(messages)
+			.where(where)
+			.orderBy(...order)
+			.limit(MATERIALISED_QUERY_LIMIT);
+		let ordered = allRows.map((row) => row.id);
+		if (collapse) {
+			const seen = new Set<string>();
+			ordered = allRows.filter((row) => (seen.has(row.thread) ? false : (seen.add(row.thread), true))).map((row) => row.id);
+		}
+		if (args.anchor) {
+			const index = ordered.indexOf(String(args.anchor));
+			if (index < 0) return { type: "anchorNotFound" };
+			// An offset that reaches before the first result clamps to 0 (RFC 8620 §5.5).
+			position = Math.max(index + Number(args.anchorOffset ?? 0), 0);
+		} else if (position < 0) position = Math.max(ordered.length + position, 0);
+		page = ordered.slice(position, position + limit);
+		if (args.calculateTotal) total = allRows.length < MATERIALISED_QUERY_LIMIT ? ordered.length : await countTotal();
 	}
-	if (args.anchor) {
-		const index = ordered.indexOf(String(args.anchor));
-		if (index < 0) return { type: "anchorNotFound" };
-		position = index + Number(args.anchorOffset ?? 0);
-	}
-	if (position < 0) position = Math.max(ordered.length + position, 0);
-	const page = ordered.slice(position, position + limit);
 
 	return {
 		accountId: ctx.accountId,
@@ -154,7 +214,7 @@ export const emailQuery: JmapMethodHandler = async (ctx, args) => {
 		canCalculateChanges: false,
 		position,
 		ids: page,
-		...(args.calculateTotal ? { total: ordered.length } : {}),
+		...(total !== undefined ? { total } : {}),
 	};
 };
 
@@ -192,12 +252,14 @@ function targetFromMailboxIds(row: MessageRow, patch: Record<string, unknown>, a
 	if (!ref || !accessible.has(ref.mailboxId)) return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown mailbox" } };
 	if (ref.mailboxId !== row.mailboxId) return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Messages cannot move between accounts' mailboxes" } };
 	if (ref.kind === "account") return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Choose a folder or system mailbox" } };
-	if (ref.kind === "folder") return { status: row.direction === "outbound" && row.status !== "draft" ? "sent" : "received", folderId: ref.folderId };
+	// A folder move is not a send: a private draft keeps a non-sent status so privateDraftForStatus leaves it private.
+	if (ref.kind === "folder") return { status: row.direction === "outbound" && row.status !== "draft" && !row.privateDraft ? "sent" : "received", folderId: ref.folderId };
 	if (ref.role === "sent" && row.direction === "inbound") return { error: { type: "invalidProperties", properties: ["mailboxIds"], description: "Received mail cannot be moved to Sent" } };
 	return { status: roleToStatus(ref.role), folderId: null };
 }
 
-function keywordsFromPatch(patch: Record<string, unknown>): { read?: boolean; starred?: boolean } {
+/** Only $seen and $flagged are writable; $promotion and any other keyword in a patch are ignored. */
+export function keywordsFromPatch(patch: Record<string, unknown>): { read?: boolean; starred?: boolean } {
 	const result: { read?: boolean; starred?: boolean } = {};
 	const apply = (keyword: string, value: unknown) => {
 		if (keyword === KEYWORD_SEEN) result.read = !!value;
@@ -214,6 +276,79 @@ function keywordsFromPatch(patch: Record<string, unknown>): { read?: boolean; st
 	return result;
 }
 
+type DraftAttachment = { blobId?: string; name?: string; type?: string; disposition?: string; cid?: string };
+
+function draftPart(value: unknown): Record<string, unknown> | null {
+	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function draftMediaType(part: Record<string, unknown>) {
+	if (part.type === undefined) return "text/plain";
+	return typeof part.type === "string" ? part.type.toLowerCase() : null;
+}
+
+function draftSubParts(part: Record<string, unknown>): unknown[] | null {
+	return part.partId == null && part.blobId == null && Array.isArray(part.subParts) && part.subParts.length
+		? part.subParts : null;
+}
+
+/** Read a body with optional alternatives, related resources, and file attachments without losing their MIME roles. */
+function structuredDraftParts(structure: unknown, bodyValues: Record<string, { value: string }>) {
+	const attachments: DraftAttachment[] = [];
+	let body = draftPart(structure);
+	for (const wrapper of ["multipart/mixed", "multipart/related"]) {
+		if (!body) return null;
+		if (draftMediaType(body) !== wrapper) continue;
+		const children = draftSubParts(body);
+		if (!children) return null;
+		const related = wrapper === "multipart/related";
+		for (const child of children.slice(1)) {
+			const part = draftPart(child);
+			if (!part || typeof part.blobId !== "string" || part.partId != null || part.subParts != null) return null;
+			const mediaType = draftMediaType(part);
+			if (!mediaType || mediaType.startsWith("multipart/")) return null;
+			const cid = typeof part.cid === "string" ? part.cid : undefined;
+			const disposition = typeof part.disposition === "string" ? part.disposition.toLowerCase() : undefined;
+			// A related resource needs its CID on the outgoing inline part.
+			if (related ? !cid || (disposition && disposition !== "inline") : cid || (disposition && disposition !== "attachment")) return null;
+			attachments.push({
+				blobId: part.blobId,
+				name: typeof part.name === "string" ? part.name : undefined,
+				type: typeof part.type === "string" ? part.type : undefined,
+				disposition: related ? "inline" : "attachment",
+				cid,
+			});
+		}
+		body = draftPart(children[0]);
+	}
+
+	if (!body) return null;
+	const alternatives = draftMediaType(body) === "multipart/alternative" ? draftSubParts(body) : [body];
+	if (!alternatives || alternatives.length > 2) return null;
+	let text: string | undefined;
+	let html: string | undefined;
+	for (const child of alternatives) {
+		const part = draftPart(child);
+		if (!part) return null;
+		const { partId, blobId, subParts, disposition, cid } = part;
+		const mediaType = draftMediaType(part);
+		if ((mediaType !== "text/plain" && mediaType !== "text/html") || blobId != null || subParts != null || cid != null
+			|| (disposition != null && (typeof disposition !== "string" || disposition.toLowerCase() !== "inline"))
+			|| typeof partId !== "string"
+			|| !Object.hasOwn(bodyValues, partId)) return null;
+		const content = bodyValues[partId]?.value;
+		if (typeof content !== "string") return null;
+		if (mediaType === "text/plain") {
+			if (text !== undefined || html !== undefined) return null;
+			text = content;
+		} else {
+			if (html !== undefined) return null;
+			html = content;
+		}
+	}
+	return { text, html, attachments };
+}
+
 /** Drafts are the only thing a client creates; everything else is a flag or a move. */
 async function createDraft(ctx: JmapContext, value: Record<string, unknown>, accessible: Set<string>) {
 	const target = resolveDraftsMailbox(value.mailboxIds, accessible);
@@ -227,34 +362,63 @@ async function createDraft(ctx: JmapContext, value: Record<string, unknown>, acc
 		return { error: { type: "forbidden", description: error instanceof Error ? error.message : "Cannot send from that address" } };
 	}
 	const addressList = (list: unknown) =>
-		Array.isArray(list) ? joinEmailAddressList((list as EmailAddressObject[]).map((item) => (item.name ? `"${item.name.replace(/"/g, '\\"')}" <${item.email}>` : item.email))) : "";
+		Array.isArray(list) ? joinEmailAddressList((list as EmailAddressObject[]).map((item) => formatEmailAddress(item.email, item.name))) : "";
 	const bodyValues = (value.bodyValues ?? {}) as Record<string, { value: string }>;
 	const partText = (parts: unknown) => (Array.isArray(parts) && parts[0]?.partId ? bodyValues[parts[0].partId]?.value ?? "" : "");
-	const text = partText(value.textBody);
-	const html = partText(value.htmlBody);
+	const structured = Object.hasOwn(value, "bodyStructure");
+	if (structured && ["textBody", "htmlBody", "attachments"].some((key) => Object.hasOwn(value, key))) {
+		return { error: { type: "invalidProperties", properties: ["bodyStructure"], description: "Use bodyStructure or the flat body and attachment properties, not both" } };
+	}
+	const parts = structured ? structuredDraftParts(value.bodyStructure, bodyValues) : {
+		text: partText(value.textBody),
+		html: partText(value.htmlBody),
+		attachments: (value.attachments as DraftAttachment[] | undefined) ?? [],
+	};
+	if (!parts) return { error: { type: "invalidProperties", properties: ["bodyStructure"], description: "Unsupported or incomplete draft body structure" } };
+	if (parts.attachments.length > MAX_ATTACHMENT_COUNT) {
+		return { error: { type: "tooLarge", description: `A message can include at most ${MAX_ATTACHMENT_COUNT} attachments` } };
+	}
 	const references = Array.isArray(value.references) ? (value.references as string[]).join(" ") : null;
-
-	const id = await insertDraft(ctx, {
+	const row: DraftRow = {
 		mailboxId: sender.mailboxId,
 		fromAddr: sender.fromAddr,
 		toAddr: addressList(value.to),
 		ccAddr: addressList(value.cc) || null,
 		bccAddr: addressList(value.bcc) || null,
 		subject: typeof value.subject === "string" ? value.subject : null,
-		textBody: text || null,
-		htmlBody: html || null,
+		textBody: parts.text || null,
+		htmlBody: parts.html || null,
 		inReplyTo: Array.isArray(value.inReplyTo) ? (value.inReplyTo as string[])[0] ?? null : null,
 		references,
-	});
-
+	};
 	const uploads: AttachmentContent[] = [];
-	for (const part of (value.attachments as Array<{ blobId?: string; name?: string; type?: string; disposition?: string; cid?: string }> | undefined) ?? []) {
+	const missingBlobs: string[] = [];
+	const maxMb = parts.attachments.length ? await getOutboundAttachmentMaxMb(ctx.env) : 0;
+	let remainingBytes = maxMb * 1_000_000;
+	for (const part of parts.attachments) {
 		const blob = part.blobId ? decodeBlobId(part.blobId) : null;
-		if (!blob || blob.kind !== "up") continue;
-		const upload = await readUpload(ctx, blob.id);
-		if (!upload) continue;
-		uploads.push({ filename: part.name ?? upload.name ?? "attachment", type: part.type ?? upload.type, content: upload.content, disposition: part.disposition === "inline" ? ("inline" as const) : ("attachment" as const), contentId: part.cid ?? null });
+		const upload = blob?.kind === "up" ? await openUpload(ctx, blob.id) : null;
+		if (!upload) {
+			if (structured && part.blobId !== undefined) missingBlobs.push(part.blobId);
+			continue;
+		}
+		if (upload.size > remainingBytes) {
+			await upload.body?.cancel().catch(() => undefined);
+			return { error: { type: "tooLarge", description: `Attachments exceed the administrator's ${maxMb} MB outgoing limit` } };
+		}
+		const content = await upload.arrayBuffer();
+		remainingBytes -= content.byteLength;
+		uploads.push({
+			filename: part.name ?? upload.customMetadata?.name ?? "attachment",
+			type: part.type ?? upload.httpMetadata?.contentType ?? "application/octet-stream",
+			content,
+			disposition: part.disposition === "inline" ? "inline" : "attachment",
+			contentId: part.cid ?? null,
+		});
 	}
+	if (missingBlobs.length) return { error: { type: "blobNotFound", notFound: missingBlobs } };
+	const id = await insertDraft(ctx, row);
+
 	if (uploads.length) {
 		try {
 			await storeMessageAttachments(ctx.env, id, uploads);
@@ -270,7 +434,10 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 	const oldState = await getEmailState(ctx);
 	if (args.ifInState && args.ifInState !== oldState) return { type: "stateMismatch" };
 	const accessible = await listAccessibleMailboxIdSet(ctx);
-	const writable = new Set((await listJmapMailboxes(ctx)).filter((row) => row.permission !== "read_only").map((row) => row.id));
+	const mailboxRows = await listJmapMailboxes(ctx);
+	const writable = new Set(mailboxRows.filter((row) => row.permission !== "read_only").map((row) => row.id));
+	// Moving or deleting mail needs full_access, as in the REST routes (canManage); delegates keep flags and drafts.
+	const manageable = new Set(mailboxRows.filter((row) => row.permission === "full_access").map((row) => row.id));
 	const created: Record<string, unknown> = {};
 	const notCreated: Record<string, unknown> = {};
 	const updated: Record<string, null> = {};
@@ -286,7 +453,7 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 		}
 		ctx.createdIds[creationId] = result.id;
 		const [row] = await loadMessages(ctx, [result.id]);
-		created[creationId] = row ? buildEmailObject(row, [], { fetchBodies: false, maxBodyValueBytes: 0 }) : { id: result.id };
+		created[creationId] = row ? buildEmailObject(row, [], { fetchBodies: false, maxBodyValueBytes: 0, promotionModes: await promotionModesOf(ctx, [row]) }) : { id: result.id };
 	}
 
 	const updates = Object.entries((args.update ?? {}) as Record<string, Record<string, unknown>>);
@@ -307,15 +474,29 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			notUpdated[id] = move.error;
 			continue;
 		}
+		if (move && !manageable.has(row.mailboxId)) {
+			notUpdated[id] = { type: "forbidden", description: "Moving mail needs full access to the mailbox" };
+			continue;
+		}
+		if (move && typeof move.folderId === "string") {
+			// A folder id in a mailboxIds patch is client input: it must be a folder of the message's own mailbox.
+			const [folder] = await ctx.db.select({ id: folders.id }).from(folders).where(and(eq(folders.id, move.folderId), eq(folders.mailboxId, row.mailboxId))).limit(1);
+			if (!folder) {
+				notUpdated[id] = { type: "invalidProperties", properties: ["mailboxIds"], description: "Unknown folder" };
+				continue;
+			}
+		}
 		const flags = keywordsFromPatch(patch);
 		const set: Partial<MessageRow> = {};
 		if (flags.read !== undefined) set.read = flags.read;
 		if (flags.starred !== undefined) set.starred = flags.starred;
 		if (move) {
-			if (move.status !== undefined) set.status = move.status;
+			if (move.status !== undefined) Object.assign(set, { status: move.status }, privateDraftForStatus(move.status));
 			if (move.folderId !== undefined) set.folderId = move.folderId;
 		}
 		if (Object.keys(set).length) await ctx.db.update(messages).set(set).where(eq(messages.id, id));
+		// Moved into Drafts, the message is gone for the mailbox's other readers.
+		if (set.privateDraft && !row.privateDraft) await logMessageHidden(ctx.db, row);
 		updated[id] = null;
 	}
 
@@ -330,7 +511,9 @@ export const emailSet: JmapMethodHandler = async (ctx, args) => {
 			notDestroyed[id] = { type: "notFound" };
 			continue;
 		}
-		if (!writable.has(row.mailboxId)) {
+		// Delegates may delete their own drafts; anything else needs full_access.
+		const ownDraft = row.status === "draft" && row.userId === ctx.auth.userId;
+		if (!writable.has(row.mailboxId) || !(manageable.has(row.mailboxId) || ownDraft)) {
 			notDestroyed[id] = { type: "forbidden" };
 			continue;
 		}
@@ -448,7 +631,7 @@ export const emailImport: JmapMethodHandler = async (ctx, args) => {
 			continue;
 		}
 		// The same values Email/get would answer, so the client can act on them straight away.
-		const object = buildEmailObject(row, (await loadAttachmentsByMessage(ctx, [row.id])).get(row.id) ?? [], { fetchBodies: false, maxBodyValueBytes: 0 });
+		const object = buildEmailObject(row, (await loadAttachmentsByMessage(ctx, [row.id])).get(row.id) ?? [], { fetchBodies: false, maxBodyValueBytes: 0, promotionModes: await promotionModesOf(ctx, [row]) });
 		created[creationId] = { id: object.id, blobId: object.blobId, threadId: object.threadId, size: object.size };
 	}
 
@@ -465,7 +648,7 @@ export const threadGet: JmapMethodHandler = async (ctx, args) => {
 	const threadKey = sql<string>`coalesce(${messages.threadId}, ${messages.id})`;
 	// Same D1 bound-parameter budget as loadMessages; dedupe so a repeated
 	// thread id cannot list its messages twice within one group.
-	const batch = Math.max(1, 100 - accessible.length);
+	const batch = Math.max(1, 100 - accessible.length - DRAFT_FILTER_PARAMS);
 	const unique = [...new Set(ids)];
 	const rows: { id: string; thread: string }[] = [];
 	for (let offset = 0; offset < unique.length; offset += batch) {

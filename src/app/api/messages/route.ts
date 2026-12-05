@@ -4,18 +4,25 @@ import type { SQL } from "drizzle-orm";
 import { getEnv } from "@/lib/cloudflare";
 import { getCurrentUser } from "@/lib/auth/cookies";
 import { getDb } from "@/db";
-import { messages, outboundJobs } from "@/db/schema";
+import { messageAttachments, messages, outboundJobs } from "@/db/schema";
+import { isInviteAttachment } from "@/lib/calendar/invite-attachment";
 import { getContactDisplayNameMap } from "@/lib/contacts/service";
-import { getSenderDisplayName } from "@/lib/contacts/utils";
+import { getPartyDisplayName } from "@/lib/contacts/utils";
 import { getFirstEmailAddressEntry, normalizeEmailAddress } from "@/lib/email/address";
 import { getMailboxAccessLevel, hasMailboxPermission, listAccessibleMailboxes } from "@/lib/mailboxes/access";
 import { tracksAccountIdentity } from "@/lib/profile/identity-utils";
 import { buildSearchConditions } from "@/lib/search/conditions";
 import { getRequestTimeZone } from "@/lib/time/utils";
 import { scheduledMessageCondition } from "@/lib/email/scheduled";
+import { selectInBatches } from "@/lib/db-params";
 import { getMessageListColumns, loadConversationPage } from "./utils";
 import type { ListMessage } from "./types";
 import { getOpenCounts } from "@/lib/tracking/open-tracking";
+import { summarizeNotesForRows } from "@/lib/notes/service";
+import { isMissingTableError } from "@/lib/database-errors";
+import { parseLimit, parseOffset } from "@/lib/api/query-params";
+import { draftsVisibleTo } from "@/lib/email/draft-access";
+import { categoryScopeCondition } from "@/lib/promotions/settings";
 
 export async function GET(request: Request) {
 	const env = getEnv();
@@ -33,13 +40,18 @@ export async function GET(request: Request) {
 	const title = url.searchParams.get("title")?.trim();
 	const read = url.searchParams.get("read");
 	const starred = url.searchParams.get("starred");
+	const category = url.searchParams.get("category");
 	const snoozed = url.searchParams.get("snoozed");
 	const scheduled = url.searchParams.get("scheduled");
-	const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 100);
-	const offset = Math.max(Number(url.searchParams.get("offset") ?? 0), 0);
+	const limit = parseLimit(url.searchParams.get("limit"), 50, 100);
+	const offset = parseOffset(url.searchParams.get("offset"));
 	// Conversation view: one row per thread, represented by its newest message
 	// that matches the filter. Drafts are never grouped.
 	const groupByThread = url.searchParams.get("group") === "thread" && status !== "draft";
+
+	if (category && (category !== "promotions" || status !== "received" || folderId)) {
+		return NextResponse.json({ error: "category=promotions needs status=received and no folderId" }, { status: 400 });
+	}
 
 	const db = getDb(env);
 	const accessibleMailboxes = await listAccessibleMailboxes(db, user);
@@ -61,6 +73,8 @@ export async function GET(request: Request) {
 	} else {
 		conditions.push(eq(messages.userId, user.id));
 	}
+	// Another user's unsent drafts are never listed, even in a shared mailbox.
+	conditions.push(draftsVisibleTo(user.id));
 	if (direction === "inbound" || direction === "outbound") {
 		conditions.push(eq(messages.direction, direction));
 	}
@@ -77,6 +91,9 @@ export async function GET(request: Request) {
 	if (status === "received" && !folderId) {
 		conditions.push(isNull(messages.folderId));
 		conditions.push(or(isNull(messages.snoozedUntil), lte(messages.snoozedUntil, new Date()))!);
+		// Promotions is its own view, only for mailboxes that turned it on; the Inbox hides what `separate` mailboxes moved there.
+		const hidden = await categoryScopeCondition(db, mailboxId ? [mailboxId] : accessibleMailboxIds, category ? "promotions" : "inbox");
+		if (hidden) conditions.push(hidden);
 	}
 	if (starred === "true") {
 		conditions.push(eq(messages.starred, true));
@@ -108,6 +125,8 @@ export async function GET(request: Request) {
 	const messageListColumns = getMessageListColumns();
 
 	let total = 0;
+	// Messages behind those rows; differs from `total` when rows are conversations.
+	let messageTotal = 0;
 	let rows: ListMessage[];
 	// Which stored messages each visible row stands for, so acting on a
 	// conversation row acts on the whole conversation within this folder.
@@ -118,17 +137,18 @@ export async function GET(request: Request) {
 	if (groupByThread) {
 		const page = await loadConversationPage({ db, where, offset, limit });
 		total = page.total;
+		messageTotal = page.messageTotal;
 		rows = page.ids.length
-			? await db.select(messageListColumns).from(messages).where(and(where, inArray(messages.id, page.ids)))
+			? await selectInBatches(page.ids, (batch) => db.select(messageListColumns).from(messages).where(and(where, inArray(messages.id, batch))))
 			: [];
 		const rowById = new Map(rows.map((row) => [row.id, row]));
 		rows = page.ids.map((id) => rowById.get(id)).filter((row): row is ListMessage => !!row);
 		const keys = rows.map((row) => row.threadId ?? row.id);
 		if (keys.length > 0) {
-			const members = await db
+			const members = await selectInBatches(keys, (batch) => db
 				.select({ id: messages.id, key: threadKey, read: messages.read })
 				.from(messages)
-				.where(and(where, inArray(threadKey, keys)));
+				.where(and(where, inArray(threadKey, batch))));
 			for (const member of members) {
 				const list = threadMessageIds.get(member.key) ?? [];
 				list.push(member.id);
@@ -151,6 +171,7 @@ export async function GET(request: Request) {
 				.offset(offset),
 		]);
 		total = totals[0]?.total ?? 0;
+		messageTotal = total;
 		rows = pageRows;
 	}
 	// Conversation sizes for the rows on this page, so the list can show "(3)"
@@ -162,25 +183,30 @@ export async function GET(request: Request) {
 			? inArray(messages.mailboxId, accessibleMailboxIds)
 			: eq(messages.userId, user.id);
 	// These enrichments depend only on the selected page, not on each other.
-	const [countRows, jobs, openCounts, contactMaps] = await Promise.all([
+	const [countRows, jobs, openCounts, noteSummaries, contactMaps, attachmentRows] = await Promise.all([
 		threadIds.length > 0
-			? db
+			? selectInBatches(threadIds, (batch) => db
 				.select({
 					threadId: messages.threadId,
 					total: count(),
 					unread: sum(sql`case when ${messages.read} then 0 else 1 end`),
 				})
 				.from(messages)
-				.where(and(scope, inArray(messages.threadId, threadIds), isNotNull(messages.threadId), notInArray(messages.status, ["draft", "trash"])))
-				.groupBy(messages.threadId)
+				.where(and(scope, inArray(messages.threadId, batch), isNotNull(messages.threadId), notInArray(messages.status, ["draft", "trash"]), draftsVisibleTo(user.id)))
+				.groupBy(messages.threadId))
 			: [],
 		scheduled === "true" && rows.length > 0
-			? db
+			? selectInBatches(rows.map((row) => row.id), (batch) => db
 				.select({ messageId: outboundJobs.messageId, scheduledAt: outboundJobs.scheduledAt })
 				.from(outboundJobs)
-				.where(and(inArray(outboundJobs.messageId, rows.map((row) => row.id)), eq(outboundJobs.status, "queued"), isNotNull(outboundJobs.scheduledAt)))
+				.where(and(inArray(outboundJobs.messageId, batch), eq(outboundJobs.status, "queued"), isNotNull(outboundJobs.scheduledAt))))
 			: [],
 		getOpenCounts(env, rows.filter((row) => row.direction === "outbound").map((row) => row.id)),
+		// Optional: a database without the notes migration has no notes to show.
+		summarizeNotesForRows(db, rows).catch((error) => {
+			if (isMissingTableError(error)) return new Map<string, { count: number; preview: string }>();
+			throw error;
+		}),
 		Promise.all(
 			Array.from(new Set(rows.map((message) => message.userId))).map(async (userId) => [
 				userId,
@@ -193,7 +219,13 @@ export async function GET(request: Request) {
 				),
 			] as const),
 		),
+		// A conversation row shows the invitation of any message it stands for.
+		selectInBatches(rows.flatMap((row) => threadMessageIds.get(row.threadId ?? row.id) ?? [row.id]), (batch) => db
+			.select({ messageId: messageAttachments.messageId, type: messageAttachments.contentType, filename: messageAttachments.filename })
+			.from(messageAttachments)
+			.where(inArray(messageAttachments.messageId, batch))),
 	]);
+	const inviteMessageIds = new Set(attachmentRows.filter(isInviteAttachment).map((row) => row.messageId));
 	const threadCounts = new Map<string, { total: number; unread: number }>();
 	for (const row of countRows) {
 		if (row.threadId) threadCounts.set(row.threadId, { total: row.total, unread: Number(row.unread ?? 0) });
@@ -219,16 +251,18 @@ export async function GET(request: Request) {
 		const folderUnread = scopedThreadCounts.get(message.threadId ?? message.id)?.unread;
 		const contactMap = contactMapsByUserId.get(message.userId);
 		const accountName = message.mailboxId ? mailboxNameMap.get(message.mailboxId) : null;
+		const firstTo = getFirstEmailAddressEntry(message.toAddr);
 		return {
 			...message,
 			snippet: message.snippet,
 			...(scheduledAtByMessageId.has(message.id) ? { scheduledAt: scheduledAtByMessageId.get(message.id) } : {}),
+			...((threadMessageIds.get(message.threadId ?? message.id) ?? [message.id]).some((id) => inviteMessageIds.has(id)) ? { hasInvite: true } : {}),
 			...(openCounts.has(message.id) ? { openCount: openCounts.get(message.id) } : {}),
+			...(noteSummaries.has(message.id) ? { noteCount: noteSummaries.get(message.id)!.count, notePreview: noteSummaries.get(message.id)!.preview } : {}),
 			fromContactName:
 				(message.direction === "outbound" ? accountName : null) ??
-				getSenderDisplayName(message.fromAddr, contactMap?.get(normalizeEmailAddress(message.fromAddr))),
-			toContactName:
-				contactMap?.get(normalizeEmailAddress(getFirstEmailAddressEntry(message.toAddr)))?.displayName ?? null,
+				getPartyDisplayName(message.fromAddr, contactMap?.get(normalizeEmailAddress(message.fromAddr))),
+			toContactName: getPartyDisplayName(firstTo, contactMap?.get(normalizeEmailAddress(firstTo))),
 			threadCount: threadStats?.total || 1,
 			threadUnread: (groupByThread ? folderUnread : threadStats?.unread) || 0,
 			...(groupByThread
@@ -237,5 +271,5 @@ export async function GET(request: Request) {
 		};
 	});
 
-	return NextResponse.json({ messages: enrichedRows, total, limit, offset, grouped: groupByThread });
+	return NextResponse.json({ messages: enrichedRows, total, messageTotal, limit, offset, grouped: groupByThread });
 }
